@@ -245,5 +245,82 @@ printf 't1\n' > "$tmp/.work/current"; rm -f "$tmp/.work/t1/gates.tsv"; ln -s "$o
 printf 'it.skip("b", () => {})\n' > "$tmp/a.test.ts"; edit "$tmp/a.test.ts" >/dev/null
 check "gate: symlinked gates.tsv not followed" ''         "$(cat "$outside/rc")"
 
+# secrets-guard.sh: dotenv reads and store reads are blocked everywhere; env dumps ask only in a keel-secrets repo
+gd_on="$tmp/guard-on"; gd_off="$tmp/guard-off"
+mkdir -p "$gd_on/.keel" "$gd_off"; git -C "$gd_on" init -q; git -C "$gd_off" init -q
+printf '# names only\nAPI_KEY\n' > "$gd_on/.keel/secrets"
+mkdir -p "$gd_on/sub"
+guard() { "$HOOKS/secrets-guard.sh"; }
+guard_bash() { jq -cn --arg c "$1" --arg d "${2:-$gd_off}" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' | guard; }
+guard_read() { jq -cn --arg f "$1" --arg d "$gd_off" '{tool_name:"Read",tool_input:{file_path:$f},cwd:$d}' | guard; }
+guard_grep() { jq -cn --arg p "$1" --arg g "$2" --arg d "$gd_off" '{tool_name:"Grep",tool_input:{pattern:"KEY",path:$p,glob:$g},cwd:$d}' | guard; }
+
+check "guard: Read .env"               '"deny"' "$(guard_read '.env')"
+check "guard: Read app/.env.local"     '"deny"' "$(guard_read 'app/.env.local')"
+check "guard: Read prod.env"           '"deny"' "$(guard_read 'prod.env')"
+check "guard: Read .ENV uppercase"     '"deny"' "$(guard_read '/x/.ENV')"
+check "guard: deny reason text"        'keel-secret import .env, then run commands with: keel-secret run -- <cmd>' "$(guard_read '.env')"
+check "guard: Grep path .env"          '"deny"' "$(guard_grep '.env' '')"
+check "guard: Grep glob .env*"         '"deny"' "$(guard_grep '' '.env*')"
+check "guard: Grep glob **/*.env"      '"deny"' "$(guard_grep '' '**/*.env')"
+check "guard: Grep glob *.ts is fine"  ''       "$(guard_grep 'src' '*.ts')"
+check "guard: Grep .env.example fine"  ''       "$(guard_grep '.env.example' '')"
+check "guard: cat .env"                '"deny"' "$(guard_bash 'cat .env')"
+check "guard: grep .env.production"    '"deny"' "$(guard_bash 'grep KEY .env.production')"
+check "guard: head config/.env"        '"deny"' "$(guard_bash 'head -5 config/.env')"
+check "guard: sed -n .env"             '"deny"' "$(guard_bash 'sed -n 1p .env')"
+check "guard: awk < .env"              '"deny"' "$(guard_bash 'awk 1 < .env')"
+check "guard: awk <.env"               '"deny"' "$(guard_bash 'awk 1 <.env')"
+check "guard: quoted .env"             '"deny"' "$(guard_bash 'cat ".env"')"
+check "guard: cat .ENV case"           '"deny"' "$(guard_bash 'cat .ENV')"
+check "guard: chained cat .env"        '"deny"' "$(guard_bash 'ls && cat .env')"
+check "guard: piped cat .env"          '"deny"' "$(guard_bash 'cat .env | head')"
+check "guard: subshell cat .env"       '"deny"' "$(guard_bash 'echo "$(cat .env)"')"
+check "guard: paren cat .env"          '"deny"' "$(guard_bash '(cat .env)')"
+check "guard: sudo cat .env"           '"deny"' "$(guard_bash 'sudo cat .env')"
+check "guard: deny beats ask"          '"deny"' "$(guard_bash 'env; cat .env' "$gd_on")"
+check "guard: keychain read"           '"deny"' "$(guard_bash 'security find-generic-password -s keel -a x -w')"
+check "guard: keychain read reason"    'This would print a stored secret' "$(guard_bash 'security find-generic-password -s keel -a x -w')"
+check "guard: secret-tool lookup"      '"deny"' "$(guard_bash 'secret-tool lookup service keel account x')"
+check "guard: secret-tool search"      '"deny"' "$(guard_bash 'secret-tool search --all service keel')"
+check "guard: powershell store.ps1"    '"deny"' "$(guard_bash 'powershell.exe -File store.ps1')"
+check "guard: dump-keychain -d"        '"deny"' "$(guard_bash 'security dump-keychain -d')"
+check "guard: dump-keychain plain"     ''       "$(guard_bash 'security dump-keychain')"
+check "guard: other keychain item"     ''       "$(guard_bash 'security find-generic-password -s other -w')"
+check "guard: secret-tool other"       ''       "$(guard_bash 'secret-tool lookup service other')"
+
+check "guard: Read .env.example"       ''       "$(guard_read '.env.example')"
+check "guard: Read .ENV.SAMPLE"        ''       "$(guard_read '.ENV.SAMPLE')"
+check "guard: Read .env.template"      ''       "$(guard_read 'a/.env.template')"
+check "guard: Read .env.dist"          ''       "$(guard_read '.env.dist')"
+check "guard: Read prod.env.defaults"  ''       "$(guard_read 'prod.env.defaults')"
+check "guard: Read environment.ts"     ''       "$(guard_read 'src/environment.ts')"
+check "guard: source .env"             ''       "$(guard_bash 'source .env')"
+check "guard: . .env"                  ''       "$(guard_bash '. .env')"
+check "guard: git add .env.example"    ''       "$(guard_bash 'git add .env.example')"
+check "guard: echo mentions .env"      ''       "$(guard_bash 'echo "copy .env.example to .env"')"
+check "guard: env FOO=1 npm test"      ''       "$(guard_bash 'env FOO=1 npm test' "$gd_on")"
+check "guard: ls -la"                  ''       "$(guard_bash 'ls -la')"
+check "guard: cat .env.example"        ''       "$(guard_bash 'cat .env.example')"
+check "guard: keel-secret import .env" ''       "$(guard_bash 'keel-secret import .env')"
+check "guard: keel-secret run"         ''       "$(guard_bash 'keel-secret run -- npm test' "$gd_on")"
+check "guard: cat .keel/secrets"       ''       "$(guard_bash 'cat .keel/secrets')"
+check "guard: grep .keel/secrets"      ''       "$(guard_bash 'grep KEY .keel/secrets')"
+
+for c in 'env' 'env | grep KEY' 'printenv' 'printenv API_KEY' 'export -p' 'declare -x' 'set' \
+         'ps eww 123' 'ps -E' 'cat /proc/self/environ' 'ls && env' 'echo $(printenv)' 'set; make'; do
+  check "guard: ask [$c]"              '"ask"'  "$(guard_bash "$c" "$gd_on")"
+  check "guard: quiet w/o manifest [$c]" ''     "$(guard_bash "$c" "$gd_off")"
+done
+check "guard: ask reason text"         'prints environment variables' "$(guard_bash 'env' "$gd_on")"
+check "guard: ask from subdirectory"   '"ask"'  "$(guard_bash 'printenv' "$gd_on/sub")"
+check "guard: set -euo pipefail; make" ''       "$(guard_bash 'set -euo pipefail; make' "$gd_on")"
+check "guard: set -x"                  ''       "$(guard_bash 'set -x' "$gd_on")"
+check "guard: ps -ef is fine"          ''       "$(guard_bash 'ps -ef' "$gd_on")"
+check "guard: export FOO=1"            ''       "$(guard_bash 'export FOO=1' "$gd_on")"
+check "guard: off switch"              ''       "$(KEEL_SECRETS=off guard_bash 'cat .env')"
+check "guard: unparseable payload"     ''       "$(printf 'not json' | guard)"
+check "guard: other tool ignored"      ''       "$(jq -cn '{tool_name:"Write",tool_input:{file_path:".env"}}' | guard)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
