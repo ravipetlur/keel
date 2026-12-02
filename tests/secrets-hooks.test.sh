@@ -687,6 +687,23 @@ check "guard: Grep content skips a gitignored .env"     ''       "$(guard_grepm 
 check "guard: Grep content, glob src/**, gitignored src/.env.local" '"deny"' "$(guard_grepm '' 'src/**' content '' "$gd_ig2")"
 check "guard: Grep content, glob **/* reads the gitignored .env" '"deny"' "$(guard_grepm '' '**/*' content '' "$gd_ig")"
 
+# S39 (item 28): Claude Code may hand rg the Grep tool's glob as several globs, split on whitespace and
+# on commas outside {...}: every piece is checked
+for g in '*.ts .env' '*.ts,.env' '*.ts, .env.local' 'src/** .env*' $'*.ts\t.envrc'; do
+  check "guard: Grep glob piece aims at a dotenv [$g]" '"deny"' "$(guard_grepm '' "$g" '' '' "$gd_cfg")"
+done
+check "guard: Grep glob with a brace list stays one glob" ''       "$(guard_grepm '' '*.{ts,tsx}' content '' "$gd_cfg")"
+check "guard: Grep content, a glob piece whitelists cfg/**" '"deny"' "$(guard_grepm '' '*.ts cfg/**' content '' "$gd_cfg")"
+check "guard: Grep content, a comma piece whitelists cfg/**" '"deny"' "$(guard_grepm '' '*.ts,cfg/**' content '' "$gd_cfg")"
+check "guard: Grep content, pieces that miss every dotenv pass" ''   "$(guard_grepm '' '*.ts, *.tsx' content '' "$gd_cfg")"
+# S40 (item 29): rg --glob-case-insensitive makes every -g/--glob an --iglob, wherever it stands
+check "guard: rg --glob-case-insensitive -g 'CFG/**'"   '"deny"' "$(gcfg "rg --glob-case-insensitive -g 'CFG/**' KEY")"
+check "guard: --glob-case-insensitive after the glob"   '"deny"' "$(gcfg "rg -g 'CFG/**' --glob-case-insensitive KEY")"
+check "guard: --no-glob-case-insensitive turns it off"  ''       "$(gcfg "rg --glob-case-insensitive --no-glob-case-insensitive -g 'CFG/**' KEY")"
+check "guard: the last of the two flags wins"          '"deny"' "$(gcfg "rg --no-glob-case-insensitive --glob-case-insensitive -g 'CFG/**' KEY")"
+check "guard: an exclude is case-insensitive too"       ''       "$(guard_bash "rg --hidden --glob-case-insensitive -g '!.ENV*' KEY" "$gd_hid")"
+check "guard: --glob-case-insensitive is a known option" ''      "$(genv 'rg --glob-case-insensitive .env src')"
+
 # Differential check: one fixture, many everyday rg commands and Grep tool inputs. Each one is judged by
 # whether ripgrep would print a dotenv line, and the guard must deny exactly then (a deny where rg reads
 # no dotenv is a false block). The judge is the real rg when the tests use one; otherwise (CI, Windows,
@@ -773,6 +790,9 @@ N|rg -T sh --hidden API_KEY
 N|rg --hidden -t ts API_KEY
 N|git ls-files | rg API_KEY
 N|rg API_KEY < src/a.ts
+R|rg --glob-case-insensitive -g 'SRC/**' API_KEY
+N|rg --glob-case-insensitive --no-glob-case-insensitive -g 'SRC/**' API_KEY
+N|rg --glob-case-insensitive -g '*' -g '!.ENV*' -g '!*.ENV' -g '!*.LOCAL' API_KEY
 CORPUS
 # The Grep tool runs rg; the judge runs rg --hidden with the tool's glob, type and path, and -l or -c
 # for the output modes that print no contents.

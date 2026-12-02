@@ -70,6 +70,25 @@ glob_one() {
   done
   return 1
 }
+# The Grep tool's glob. Claude Code may hand rg several globs from it, split on whitespace and on
+# commas outside {...}, so GG holds the glob as given and, when it splits, each piece.
+grep_globs() {  # glob → GG
+  local g=$1 i=0 n=${#1} c cur= br=0 split=0
+  GG=(); [ -n "$g" ] || return 0
+  GG+=("$g")
+  while [ $i -lt $n ]; do
+    c=${g:$i:1}
+    case "$c" in
+      ' '|$'\t'|$'\n'|$'\r') split=1; [ -n "$cur" ] && GG+=("$cur"); cur= ;;
+      ',') if [ $br -eq 0 ]; then split=1; [ -n "$cur" ] && GG+=("$cur"); cur=; else cur="$cur$c"; fi ;;
+      '{') br=$((br+1)); cur="$cur$c" ;;
+      '}') [ $br -gt 0 ] && br=$((br-1)); cur="$cur$c" ;;
+      *) cur="$cur$c" ;;
+    esac
+    i=$((i+1))
+  done
+  if [ $split -eq 1 ]; then [ -n "$cur" ] && GG+=("$cur"); else GG=("$g"); fi
+}
 grep_glob_hit() {
   local g=$1 pre rest items post cand
   case "$g" in
@@ -98,7 +117,8 @@ case "$tool" in
     exit 0 ;;
   Grep)
     [ -n "$g_path" ] && is_dotenv "$g_path" && deny_dotenv "$g_path"
-    [ -n "$g_glob" ] && grep_glob_hit "$g_glob" && deny_glob "$g_glob"
+    grep_globs "$g_glob"
+    for x in ${GG[@]+"${GG[@]}"}; do grep_glob_hit "$x" && deny_glob "$g_glob"; done
     [ "$g_mode" = content ] || exit 0 ;;   # content output gets rg's recursive check, at the end
   Bash) [ -z "$cmd" ] && exit 0 ;;
   *) exit 0 ;;
@@ -247,6 +267,7 @@ rg_prep() {  # the command's rg globs, in order → rgx rga rgd rgn rgc; rgwl=1 
   for x in ${rglobs[@]+"${rglobs[@]}"}; do
     g=$x; rgc[$k]=0; rgn[$k]=0
     case "$g" in "$ic"*) rgc[$k]=1; g=${g#"$ic"} ;; esac
+    [ "$gci" = 1 ] && rgc[$k]=1   # --glob-case-insensitive: every -g/--glob is an --iglob
     case "$g" in '!'*) rgn[$k]=1; g=${g#!} ;; *) rgwl=1 ;; esac
     rg_xlate "$g"; rgx[$k]=$RX; rga[$k]=$RA; rgd[$k]=$RD
     k=$((k+1))
@@ -501,7 +522,7 @@ vcheck() {  # option (compared case-sensitively: -T is not -t), value
 #   and uncertain=1 for an option this table does not know.
 # A short-option bundle runs up to its first letter that takes a value: the rest of the word is that
 # value, or the next word when the letter ends the bundle (-rnA 3, -rnA3).
-known_long=" recursive dereference-recursive hidden no-ignore no-ignore-vcs no-ignore-dot no-ignore-parent no-ignore-global line-number ignore-case no-messages with-filename no-filename word-regexp line-regexp invert-match fixed-strings extended-regexp perl-regexp basic-regexp only-matching null null-data text binary binary-files color colour no-color smart-case case-sensitive count files-with-matches files-without-match quiet silent include exclude exclude-dir exclude-from glob iglob type type-not files heading no-heading column json stats follow max-count context after-context before-context unrestricted pcre2 multiline vimgrep sort sortr no-line-number trim label initial-tab byte-offset no-config debug trace line-buffered mmap no-mmap invert files-with-matches directories "
+known_long=" recursive dereference-recursive hidden no-ignore no-ignore-vcs no-ignore-dot no-ignore-parent no-ignore-global line-number ignore-case no-messages with-filename no-filename word-regexp line-regexp invert-match fixed-strings extended-regexp perl-regexp basic-regexp only-matching null null-data text binary binary-files color colour no-color smart-case case-sensitive count files-with-matches files-without-match quiet silent include exclude exclude-dir exclude-from glob iglob glob-case-insensitive no-glob-case-insensitive type type-not files heading no-heading column json stats follow max-count context after-context before-context unrestricted pcre2 multiline vimgrep sort sortr no-line-number trim label initial-tab byte-offset no-config debug trace line-buffered mmap no-mmap invert files-with-matches directories "
 opt_kind() {  # tool, argument
   local s ch k rest vl sl
   shopt -u nocasematch
@@ -595,6 +616,8 @@ optcheck() {  # option
     rg)   case "$1" in
             --no-ignore*) noign=1 ;;
             --hidden) hid=1 ;;
+            --glob-case-insensitive) gci=1 ;;
+            --no-glob-case-insensitive) gci=0 ;;
             --unrestricted) ucount=$((ucount+1)) ;;
             --quiet|--files-with-matches|--files-without-match|--count|--files) rquiet=1 ;;
             --*) ;;
@@ -960,7 +983,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       quiet=0; [ "$gf" = grep ] && grep_is_quiet
       if [ $quiet -eq 0 ]; then
         pat_given=0; nextis=""; valopt=""; globs=(); excl=(); excld=(); incl=(); pat_arg=""; uncertain=0; rec=0; deref=0; paths=()
-        ucount=0; hid=0; noign=0; rquiet=0; ddash=0; rglobs=(); tnames=(); tnots=(); tadd=()
+        ucount=0; hid=0; noign=0; gci=0; rquiet=0; ddash=0; rglobs=(); tnames=(); tnots=(); tadd=()
         for a in ${args[@]+"${args[@]}"}; do
           case "$nextis" in
             pat) nextis=""; pat_arg=$a; continue ;;
@@ -1082,8 +1105,8 @@ done
 # recursive check as rg in Bash: its path, glob and type, with hidden files searched (keel can't see
 # whether the tool passes --hidden). files_with_matches (the default) and count print no contents.
 if [ "$tool" = Grep ]; then
-  gf=rg; hid=1; ucount=0; noign=0; incl=(); excl=(); excld=(); rglobs=(); tnames=(); tnots=(); tadd=()
-  [ -n "$g_glob" ] && vcheck --glob "$g_glob"
+  gf=rg; hid=1; ucount=0; noign=0; gci=0; incl=(); excl=(); excld=(); rglobs=(); tnames=(); tnots=(); tadd=()
+  for x in ${GG[@]+"${GG[@]}"}; do vcheck --glob "$x"; done
   [ -n "$g_type" ] && tnames+=("$g_type")
   search_dotenv rg 0 ${g_path:+"$g_path"}
   exit 0
