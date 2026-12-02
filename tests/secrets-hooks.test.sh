@@ -954,5 +954,11 @@ mkdir -p "$gd_sup/config"; printf 'K=1\n' > "$gd_sup/config/app.env"
 check "guard: a submodule doesn't cut off the other dotenvs"      'config/app.env' "$(guard_bash 'rg --hidden KEY' "$gd_sup")"
 skip_end
 
+# Follow-up F4: a "!" piece of a Grep glob excludes; it is never a glob aimed at dotenv files
+check "guard: Grep content, the guard's own exclusions pass [!.env* !*.env]" '' "$(guard_grepm '' '!.env* !*.env' content '' "$gd_hid")"
+check "guard: Grep content, [!.env* !*.env] leave cfg/prod.env out" ''         "$(guard_grepm '' '!.env* !*.env' content '' "$gd_cfg")"
+check "guard: Grep files_with_matches, [!*.env] passes"                 ''      "$(guard_grepm '' '!*.env' '' '' "$gd_cfg")"
+check "guard: Grep content, [!*.ts] still reads cfg/prod.env"         '"deny"'  "$(guard_grepm '' '!*.ts' content '' "$gd_cfg")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

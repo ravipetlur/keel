@@ -124,8 +124,9 @@ case "$tool" in
   Grep)
     [ -n "$g_path" ] && is_dotenv "$g_path" && deny_dotenv "$g_path"
     grep_globs "$g_glob"
-    [ -n "$g_glob" ] && grep_glob_hit "$g_glob" && deny_glob "$g_glob"   # as given, and each piece
-    for x in ${GG[@]+"${GG[@]}"}; do grep_glob_hit "$x" && deny_glob "$g_glob"; done
+    # Only positive globs can aim rg at a dotenv. A "!" piece excludes (the guard's own advice), and the glob
+    # as given is checked only when it doesn't split.
+    for x in ${GG[@]+"${GG[@]}"}; do case "$x" in '!'*) ;; *) grep_glob_hit "$x" && deny_glob "$g_glob" ;; esac; done
     [ "$g_mode" = content ] || exit 0     # content output gets rg's recursive check, at the end
     # Claude Code splits on JavaScript whitespace, Unicode spaces too: keel models ASCII only, so it fails closed.
     case "$g_glob" in *[![:ascii:]]*) decide deny "[keel secrets] The Grep glob $g_glob has a non-ASCII character, so keel can't tell how Claude Code splits it or which files it covers, and content output could print secret values from a dotenv file. Use an ASCII glob, or use output_mode files_with_matches." ;; esac
