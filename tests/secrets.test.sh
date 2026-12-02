@@ -528,7 +528,7 @@ check_rc "dialog: stray argument exit 2" "2" "$rc"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL KEEL_FAKE_DIALOG
 
 # import (fakes only)
-IMPENV="$tmp/fixture.env"
+IMPENV="$(cd "$tmp" && pwd -P)/fixture.env"
 printf '%s\n' '# a comment' 'export A_KEY=SENTINELaaaa1111' 'B_KEY = "SENTINEL b # not comment"' "C_KEY='SENTINEL \$literal'" \
   'D_KEY=SENTINELdddd # comment' 'PEM="-----BEGIN-----' 'SENTINELpem12345' '-----END-----"' 'bad-key=x' 'EMPTY=' 'A_KEY=SENTINELaaaa2222' > "$IMPENV"
 for os in macos linux windows; do
@@ -548,7 +548,7 @@ for os in macos linux windows; do
   check "import $os: warning for empty value line" "line 10" "$(cat "$tmp/imp.err")"
   check "import $os: warnings carry no value or key" "" "$(grep -e SENTINEL -e 'bad-key' -e EMPTY "$tmp/imp.err")"
   check "import $os: summary" "imported 5 secrets from $IMPENV: A_KEY, B_KEY, C_KEY, D_KEY, PEM" "$(cat "$tmp/imp.out")"
-  check "import $os: summary says file unchanged" "was not changed. You can delete it now." "$(cat "$tmp/imp.out")"
+  check "import $os: skipped lines are counted, file not called deletable" "2 lines were skipped; fix them before deleting $IMPENV\\." "$(cat "$tmp/imp.out")"
   check "import $os: stdout has no stored lines" "" "$(grep '^stored' "$tmp/imp.out")"
   check "import $os: file unchanged" "$sum1" "$(cksum < "$IMPENV")"
   check "import $os: manifest has the 5 names" "A_KEY B_KEY C_KEY D_KEY PEM" "$(grep -v '^#' "$p/.keel/secrets" | tr '\n' ' ' | sed 's/ $//')"
@@ -574,6 +574,50 @@ for os in macos linux windows; do
   # import stores the value only in the store: a second import changes nothing visible
   cap ks "$p" import "$IMPENV"; check_rc "import $os: re-import exit 0" "0" "$rc"
   check "import $os: re-import keeps manifest unique" "1" "$(grep -c '^A_KEY' "$p/.keel/secrets")"
+  # --- fix round 1 ---
+  printf 'SHORT_K=abc\n' > "$tmp/short.env"; cap ks "$p" import "$tmp/short.env"
+  check "import $os: short value still warns" "SHORT_K is shorter than 8" "$out"
+  # I2: a quoted multi-line value under an invalid key is consumed whole
+  printf 'bad-key="x\nZZTOP=leakleak\n"\nGOOD=goodgood1\n' > "$tmp/i2.env"
+  cap ks "$p" import "$tmp/i2.env"
+  check "import $os: invalid key multi-line imports only GOOD" "imported 1 secret from .*: GOOD$" "$out"
+  check "import $os: invalid key multi-line leaks no name" "" "$(grep -e ZZTOP "$p/.keel/secrets"; printf '%s' "$out" | grep ZZTOP)"
+  check "import $os: invalid key warns once at start line" "line 1: invalid name" "$out"
+  # I3: text after a closing quote, unclosed quote swallowing later keys
+  printf 'A_Q="abcabcabc\nB_Q=secretBBB1\nC_Q="secretCCC1"\nD_Q=secretDDD1\nJ_Q="{"a":1}"\nL_Q='"'"'it'"'"'s'"'"'\n' > "$tmp/i3.env"
+  cap ks "$p" import "$tmp/i3.env"
+  check "import $os: swallowed values not stored" "imported 1 secret from .*: D_Q$" "$out"
+  check "import $os: swallow warns with start line" "line 1: unexpected text" "$out"
+  check "import $os: json-ish quote warns" "line 5: unexpected text" "$out"
+  check "import $os: apostrophe warns" "line 6: unexpected text" "$out"
+  check "import $os: skipped lines are not called deletable" "fix them before deleting" "$out"
+  check "import $os: nothing leaked into manifest" "" "$(grep -e A_Q -e B_Q -e C_Q -e J_Q -e L_Q "$p/.keel/secrets")"
+  printf 'U_Q="never closed\nV_Q=vvvvvvvv1\n' > "$tmp/i3b.env"
+  cap ks "$p" import "$tmp/i3b.env"
+  check_rc "import $os: unclosed quote at EOF stores nothing" "1" "$rc"
+  check "import $os: unclosed quote warns" "line 1: quoted value is never closed" "$out"
+  printf 'T_Q="ok1ok1ok1"   # trailing comment\n' > "$tmp/i3c.env"
+  cap ks "$p" import "$tmp/i3c.env"; check "import $os: comment after closing quote ok" "imported 1 secret" "$out"
+  # escapes inside double quotes, exact whitespace on a multi-line first line
+  printf 'ESC_Q="a\\nb\\"c\\\\d\\$e"\nM_Q="abc   \ndef"\n' > "$tmp/esc.env"
+  cap ks "$p" import "$tmp/esc.env"; check_rc "import $os: escapes exit 0" "0" "$rc"
+  check "import $os: escapes decoded" "same" "$(rt "$p" ESC_Q $'a\nb"c\\d$e')"
+  check "import $os: trailing space kept in multi-line value" "same" "$(rt "$p" M_Q $'abc   \ndef')"
+  # I4/I5: paths
+  mkdir -p "$p/sub"; printf 'REL_KEY=relrelrel1\n' > "$p/sub/rel.env"
+  subabs="$(cd "$p/sub" && pwd -P)"
+  cap bash -c 'cd "$1" && "$2" import rel.env' _ "$p/sub" "$ROOT/bin/keel-secret"
+  check "import $os: relative file shown absolute" "imported 1 secret from $subabs/rel.env: REL_KEY" "$out"
+  cap ks "$p" import $'x\033[31my.env'; check_rc "import $os: control byte in path exit 1" "1" "$rc"
+  check "import $os: control byte path not echoed" "" "$(printf '%s' "$out" | LC_ALL=C grep "$(printf '\033')")"
+  cap ks "$p" import 'API_KEY=SENTINELvalue999'
+  check_rc "import $os: unreadable arg exit 1" "1" "$rc"
+  check "import $os: unreadable arg message" "can't read the file (argument #1)" "$out"
+  longd="$tmp/$(printf 'd%.0s' $(seq 150))"; mkdir -p "$longd"; printf 'LONGP_KEY=longlong12\n' > "$longd/a.env"
+  longabs="$(cd "$longd" && pwd -P)"
+  cap ks "$p" import "$longd/a.env"
+  check "import $os: long path shown in full" "imported 1 secret from $longabs/a.env: LONGP_KEY" "$out"
+  check "import $os: long path in delete line" "^$longabs/a.env was not changed. You can delete it now.$" "$out"
 done
 export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/istore-sb"
 git init -q "$tmp/i-sb"
@@ -581,11 +625,21 @@ cap env KEEL_FAKE_SANDBOX=1 bash -c 'cd "$1" && "$2" import "$3"' _ "$tmp/i-sb" 
 check_rc "import: sandbox exit 3" "3" "$rc"
 check "import: sandbox machine line" "^keel-secret: needs-developer: sandbox$" "$(printf '%s\n' "$out" | grep needs-developer)"
 check "import: sandbox dev command" "keel-secret' *import\|keel-secret import" "$out"
+# sandbox: machine line is the very first stderr line, warnings follow it, relative FILE shown absolute
+mkdir -p "$tmp/i-sb/sub"; printf 'bad-key=x\nEMPTY=\nA_KEY=SENTINELaaaa2222\nSHORTY=abc\n' > "$tmp/i-sb/sub/rel.env"
+sbabs="$(cd "$tmp/i-sb/sub" && pwd -P)"
+out="$(cd "$tmp/i-sb/sub" && KEEL_FAKE_SANDBOX=1 "$ROOT/bin/keel-secret" import rel.env 2>&1 >/dev/null)"; rc=$?; seen="$seen$out"
+check_rc "import: sandbox from subdir exit 3" "3" "$rc"
+check "import: sandbox machine line only once" "1" "$(printf "%s\n" "$out" | grep -c needs-developer)"
+check "import: machine line is first" "^keel-secret: needs-developer: sandbox$" "$(printf '%s\n' "$out" | sed -n 1p)"
+check "import: warnings come after the machine line" "line 1: invalid name" "$(printf "%s\n" "$out" | sed -n "2,\$p")"
+check "import: sandbox command has the absolute path" "keel-secret.* import $sbabs/rel.env" "$out"
 export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/istore-big" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
-git init -q "$tmp/i-big"; printf 'BIG_KEY=%s\n' "$(printf 'ü%.0s' $(seq 1400))" > "$tmp/big.env"
+git init -q "$tmp/i-big"; { printf 'OK_FIRST=okokokok1\n'; printf 'BIG_KEY=%s\n' "$(printf 'ü%.0s' $(seq 1400))"; } > "$tmp/big.env"
 cap ks "$tmp/i-big" import "$tmp/big.env"
 check_rc "import: too large exit 1" "1" "$rc"
 check "import: too large message" "too large for" "$out"
+check "import: too large lists what was stored" "^already stored: OK_FIRST$" "$out"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
 
 # nothing derived from any value in any output captured above

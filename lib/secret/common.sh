@@ -4,6 +4,7 @@
 
 ks_die() { # code, message
   printf 'keel-secret: %s\n' "$2" >&2
+  [ -z "${KS_TRAIL:-}" ] || printf '%s\n' "$KS_TRAIL" >&2
   exit "$1"
 }
 
@@ -12,6 +13,7 @@ ks_needs_dev() { # reason, message lines...
   printf 'keel-secret: needs-developer: %s\n' "$reason" >&2
   local line
   for line in "$@"; do printf '%s\n' "$line" >&2; done
+  [ -z "${KS_TRAIL:-}" ] || printf '%s\n' "$KS_TRAIL" >&2
   exit 3
 }
 
