@@ -4,13 +4,15 @@
 set -u
 store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
 mkdir -p "$store"
-echo call >> "$store/calls"
+echo "call $*" >> "$store/calls"
+[ "${KEEL_FAKE_PS_MODE:-}" = silent ] && exit 0
 if printf 'QQ==' | base64 -d >/dev/null 2>&1; then d=-d; else d=-D; fi
 TAB=$'\t'
 while IFS="$TAB" read -r op acct a b; do
   f="$store/$(printf 'keel:%s' "$acct" | od -An -tx1 -v | tr -d ' \n').cred"
   case "$op" in
     put)
+      case "${KEEL_FAKE_PS_MODE:-}" in verify-failed) echo 'err verify-failed'; continue ;; exception) echo 'err SomeException'; continue ;; esac
       size="$(printf '%s' "$b" | base64 "$d" | LC_ALL=C wc -c | tr -d ' ')"
       if [ "$size" -gt 2560 ]; then echo 'err too-big'
       else printf '%s' "$a" | base64 "$d" > "$f.label"; printf '%s' "$b" > "$f"; echo ok; fi ;;

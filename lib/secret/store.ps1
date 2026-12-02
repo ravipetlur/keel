@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class KeelCred {
+public static class KeelStore {
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
   public struct CREDENTIAL {
     public uint Flags;
@@ -39,7 +39,7 @@ public static class KeelCred {
   static extern void CredFree(IntPtr buffer);
 
   // 0 on success, else the Win32 error code.
-  public static int Put(string target, string user, string comment, byte[] blob) {
+  static int Put(string target, string user, string comment, byte[] blob) {
     IntPtr mem = Marshal.AllocHGlobal(blob.Length == 0 ? 1 : blob.Length);
     try {
       Marshal.Copy(blob, 0, mem, blob.Length);
@@ -60,7 +60,7 @@ public static class KeelCred {
   }
 
   // 0 on success (blob set), else the Win32 error code (1168 = not found).
-  public static int Get(string target, out byte[] blob) {
+  static int Get(string target, out byte[] blob) {
     blob = null;
     IntPtr p;
     if (!CredReadW(target, 1, 0, out p)) return Marshal.GetLastWin32Error();
@@ -74,8 +74,57 @@ public static class KeelCred {
     }
   }
 
-  public static int Del(string target) {
+  static int Del(string target) {
     return CredDeleteW(target, 1, 0) ? 0 : Marshal.GetLastWin32Error();
+  }
+  static bool Same(byte[] a, byte[] b) {
+    if (a == null || b == null || a.Length != b.Length) return false;
+    for (int i = 0; i < a.Length; i++) { if (a[i] != b[i]) return false; }
+    return true;
+  }
+
+  // One request line in, one response line out. Never returns message text or request content.
+  public static string Handle(string line) {
+    byte[] blob = null;
+    try {
+      string[] f = line.TrimEnd('\r').Split('\t');
+      string target = "keel:" + f[1];
+      int rc;
+      switch (f[0]) {
+        case "put":
+          string label = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(f[2]));
+          if (label.Length > 256) label = label.Substring(0, 256);
+          string user = f[1].Length > 512 ? f[1].Substring(0, 512) : f[1];
+          blob = Convert.FromBase64String(f[3]);
+          if (blob.Length > 2560) return "err too-big";
+          rc = Put(target, user, label, blob);
+          if (rc != 0) return "err write-failed-" + rc;
+          byte[] back;
+          rc = Get(target, out back);
+          bool same = rc == 0 && Same(blob, back);
+          if (back != null) Array.Clear(back, 0, back.Length);
+          return same ? "ok" : "err verify-failed";
+        case "get":
+          rc = Get(target, out blob);
+          if (rc == 1168) return "missing";
+          if (rc != 0) return "err read-failed-" + rc;
+          return "val " + Convert.ToBase64String(blob);
+        case "has":
+          rc = Get(target, out blob);
+          return rc == 0 ? "yes" : "no";
+        case "del":
+          rc = Del(target);
+          if (rc == 0) return "ok";
+          if (rc == 1168) return "missing";
+          return "err delete-failed-" + rc;
+        default:
+          return "err unknown-op";
+      }
+    } catch (Exception e) {
+      return "err " + e.GetType().Name;
+    } finally {
+      if (blob != null) Array.Clear(blob, 0, blob.Length);
+    }
   }
 }
 '@ | Out-Null
@@ -85,53 +134,11 @@ $out = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
 $out.NewLine = "`n"
 $out.AutoFlush = $true
 
-function Same([byte[]]$a, [byte[]]$b) {
-  if ($a.Length -ne $b.Length) { return $false }
-  for ($i = 0; $i -lt $a.Length; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }
-  return $true
-}
-
-function Handle([string]$line) {
-  $f = $line.TrimEnd("`r").Split("`t")
-  $target = 'keel:' + $f[1]
-  switch ($f[0]) {
-    'put' {
-      $label = $utf8.GetString([Convert]::FromBase64String($f[2]))
-      $blob = [Convert]::FromBase64String($f[3])
-      if ($blob.Length -gt 2560) { return 'err too-big' }
-      $rc = [KeelCred]::Put($target, $f[1], $label, $blob)
-      if ($rc -ne 0) { return "err write-failed-$rc" }
-      # Read back and compare, so a failed update over an old credential is never "ok".
-      [byte[]]$back = $null
-      $rc = [KeelCred]::Get($target, [ref]$back)
-      if ($rc -ne 0 -or -not (Same $blob $back)) { return 'err verify-failed' }
-      return 'ok'
-    }
-    'get' {
-      [byte[]]$blob = $null
-      $rc = [KeelCred]::Get($target, [ref]$blob)
-      if ($rc -eq 1168) { return 'missing' }
-      if ($rc -ne 0) { return "err read-failed-$rc" }
-      return 'val ' + [Convert]::ToBase64String($blob)
-    }
-    'del' {
-      $rc = [KeelCred]::Del($target)
-      if ($rc -eq 0) { return 'ok' }
-      if ($rc -eq 1168) { return 'missing' }
-      return "err delete-failed-$rc"
-    }
-    'has' {
-      [byte[]]$blob = $null
-      $rc = [KeelCred]::Get($target, [ref]$blob)
-      if ($rc -eq 0) { return 'yes' }
-      return 'no'
-    }
-    default { return 'err unknown-op' }
-  }
-}
-
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  try { $resp = Handle $line }
-  catch { $resp = 'err ' + $_.Exception.GetType().Name }
-  $out.WriteLine([string]$resp)
+# All request handling is inside [KeelStore]::Handle so no value passes through a PowerShell
+# function parameter (module logging would record those). Under -File with redirected stdin the
+# host delivers the lines as pipeline input, so read $input then; otherwise read the console.
+if ($MyInvocation.ExpectingInput) {
+  foreach ($line in $input) { $out.WriteLine([KeelStore]::Handle([string]$line)) }
+} else {
+  while ($null -ne ($line = [Console]::In.ReadLine())) { $out.WriteLine([KeelStore]::Handle($line)) }
 }

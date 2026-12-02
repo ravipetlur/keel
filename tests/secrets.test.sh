@@ -228,6 +228,26 @@ for os in macos linux windows; do
     oddkey="$(printf 'keel/%s' "$(libeval "$odd" 'ks_account API_KEY')" | od -An -tx1 -v | tr -d ' \n')"
     check "$os: odd folder label stored" "^keel: API_KEY (my odd prøj-$os)$" "$(cat "$KEEL_FAKE_STORE/$oddkey.item.label")"
   fi
+  if [ "$os" = windows ]; then
+    oddkey="$(printf 'keel:%s' "$(libeval "$odd" 'ks_account API_KEY')" | od -An -tx1 -v | tr -d ' \n')"
+    check "$os: odd folder label stored" "^keel: API_KEY (my \"odd\" prøj-$os)$" "$(cat "$KEEL_FAKE_STORE/$oddkey.cred.label")"
+    check "$os: helper invoked with the fixed flags" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File .*store.ps1$" "$(tail -n 1 "$KEEL_FAKE_STORE/calls")"
+    printf 'L1\nL2\nL3\n' >> "$p/.keel/secrets"; : > "$KEEL_FAKE_STORE/calls"
+    cap ks "$p" list
+    check "$os: list is one PowerShell call" "^1$" "$(wc -l < "$KEEL_FAKE_STORE/calls" | tr -d ' ')"
+    longd="$tmp/$(printf 'd%.0s' $(seq 250))"; git init -q "$longd"
+    capin "$V4" ks "$longd" set API_KEY --stdin
+    check_rc "$os: 250-char folder name stores" "0" "$rc"
+    longkey="$(printf 'keel:%s' "$(libeval "$longd" 'ks_account API_KEY')" | od -An -tx1 -v | tr -d ' \n')"
+    check "$os: label capped at 256" "^256$" "$(wc -c < "$KEEL_FAKE_STORE/$longkey.cred.label" | tr -d ' ')"
+    for mode in silent verify-failed exception; do
+      capin "$V1" env KEEL_FAKE_PS_MODE=$mode bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
+      check_rc "$os: helper $mode exits 1" "1" "$rc"
+      check "$os: helper $mode no stored claim" "" "$(printf '%s' "$out" | grep stored)"
+    done
+    check "$os: silent helper diagnosed" "the Windows store helper did not answer" "$(printf '%s' "$V1" | env KEEL_FAKE_PS_MODE=silent bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret" 2>&1)"
+    check "$os: no heredoc or here-string in backend" "0" "$(grep -c '<<' "$ROOT/lib/secret/backend-windows.sh")"
+  fi
 done
 
 # macos: sandboxed write and delete, failed write over an existing item

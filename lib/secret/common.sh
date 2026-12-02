@@ -164,6 +164,18 @@ ks_get_all() {
   done
 }
 
+# ks_has_all ACCOUNT... fills KS_HAS[i] (1/0) in argument order.
+# A backend may define be_has_all to replace this loop.
+ks_has_all() {
+  KS_HAS=()
+  if declare -F be_has_all >/dev/null 2>&1; then be_has_all "$@"; return; fi
+  local a i=0
+  for a in "$@"; do
+    if be_has "$a"; then KS_HAS[$i]=1; else KS_HAS[$i]=0; fi
+    i=$((i+1))
+  done
+}
+
 # One sanitizer for manifest notes, on write and on display. Allowlist: printable ASCII only,
 # anything else becomes "?"; 120 bytes max.
 ks_sanitize_note() { # stdin -> stdout

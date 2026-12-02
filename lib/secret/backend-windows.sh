@@ -2,7 +2,10 @@
 # Windows Credential Manager backend. Sourced by common.sh; bash 3.2 compatible.
 # Talks to lib/secret/store.ps1 (run by powershell.exe) over stdin/stdout: one TAB-separated
 # request per line, one response line per request, values and labels as base64 of UTF-8.
-# Nothing sensitive ever goes in argv.
+# Nothing sensitive goes in argv, and no value or encoding of it goes through a heredoc or
+# here-string (bash can back those with a temp file): pipes and process substitution only.
+
+if printf 'QQ==' | base64 -d >/dev/null 2>&1; then _W_D=-d; else _W_D=-D; fi
 
 be_label() { echo "Windows Credential Manager"; }
 
@@ -22,25 +25,45 @@ _w_ps() {
 }
 
 _w_enc() { base64 | tr -d '\n'; }
-_w_dec() {
-  local d
-  if printf 'QQ==' | base64 -d >/dev/null 2>&1; then d=-d; else d=-D; fi
-  base64 "$d"
+_w_dec() { base64 "$_W_D"; }
+_w_noanswer() { echo "keel-secret: the Windows store helper did not answer" >&2; }
+
+# _w_batch OP ACCOUNT...: one PowerShell call; fills _W_R[i] with the response to each request.
+# Returns 1 (and says so) if the helper gave fewer answers than requests.
+_w_batch() {
+  local op="$1" a line i=0 n
+  shift; n=$#
+  _W_R=()
+  [ "$n" -gt 0 ] || return 0
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [ "$i" -lt "$n" ] || break
+    _W_R[$i]="$line"; i=$((i+1))
+  done < <(for a in "$@"; do printf '%s\t%s\n' "$op" "$a"; done | _w_ps)
+  [ "$i" -eq "$n" ] && return 0
+  _w_noanswer
+  return 1
 }
 
-# _w_one REQUEST...: send the lines, print the first response line without any CR.
-_w_one() {
-  local line
-  line="$(printf '%s\n' "$@" | _w_ps | head -n 1)" || return 1
-  printf '%s' "${line%$'\r'}"
-}
+be_has() { _w_batch has "$1" || return 1; [ "${_W_R[0]}" = yes ]; }
 
-be_has() { [ "$(_w_one "$(printf 'has\t%s' "$1")")" = yes ]; }
+# be_has_all ACCOUNT...: fills KS_HAS[i] (1/0) with one PowerShell call.
+be_has_all() {
+  local i=0 a
+  KS_HAS=()
+  for a in "$@"; do KS_HAS[$i]=0; i=$((i+1)); done
+  _w_batch has "$@" || return 1
+  i=0
+  for a in "$@"; do
+    [ "${_W_R[$i]}" = yes ] && KS_HAS[$i]=1
+    i=$((i+1))
+  done
+}
 
 # be_put ACCOUNT LABEL; value on stdin. 0 ok, 1 error, 14 too big.
 be_put() {
-  local acct="$1" lb vb req resp
-  lb="$(printf '%s' "$2" | _w_enc)"
+  local acct="$1" lb vb resp
+  lb="$(printf '%s' "${2:0:256}" | _w_enc)"
   vb="$(cat; printf x)"; vb="${vb%x}"
   vb="$(printf '%s' "$vb" | _w_enc)"
   # the request travels on a pipe, never in argv (printf is a builtin)
@@ -50,37 +73,35 @@ be_put() {
   case "$resp" in
     ok) return 0 ;;
     "err too-big") return 14 ;;
+    "") _w_noanswer; return 1 ;;
     *) return 1 ;;
   esac
 }
 
 be_get() {
-  local resp
-  resp="$(_w_one "$(printf 'get\t%s' "$1")")"
-  case "$resp" in
-    "val "*) printf '%s' "${resp#val }" | _w_dec ;;
+  _w_batch get "$1" || return 1
+  case "${_W_R[0]}" in
+    "val "*) printf '%s' "${_W_R[0]#val }" | _w_dec ;;
     *) return 1 ;;
   esac
 }
 
 # be_get_all ACCOUNT...: one PowerShell call for all of them.
 be_get_all() {
-  local a i=0 out line
+  local a i=0
   KS_VAL=(); KS_HAS=()
-  out="$(for a in "$@"; do printf 'get\t%s\n' "$a"; done | _w_ps)"
+  [ "$#" -gt 0 ] || return 0
   for a in "$@"; do KS_HAS[$i]=0; KS_VAL[$i]=; i=$((i+1)); done
+  _w_batch get "$@" || return 1
   i=0
-  while IFS= read -r line; do
-    line="${line%$'\r'}"
-    [ "$i" -lt "$#" ] || break
-    case "$line" in
-      "val "*) KS_HAS[$i]=1; KS_VAL[$i]="$(printf '%s' "${line#val }" | _w_dec)" ;;
+  for a in "$@"; do
+    case "${_W_R[$i]}" in
+      "val "*) KS_HAS[$i]=1; KS_VAL[$i]="$(printf '%s' "${_W_R[$i]#val }" | _w_dec)" ;;
     esac
     i=$((i+1))
-  done <<EOF2
-$out
-EOF2
+  done
+  _W_R=()
 }
 
 # be_del ACCOUNT: 0 deleted, 1 missing or failed.
-be_del() { [ "$(_w_one "$(printf 'del\t%s' "$1")")" = ok ]; }
+be_del() { _w_batch del "$1" || return 1; [ "${_W_R[0]}" = ok ]; }
