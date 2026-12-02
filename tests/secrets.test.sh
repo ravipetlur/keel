@@ -756,6 +756,23 @@ check_rc "import: manifest write failure exit 1" "1" "$rc"
 check "import: manifest failure still lists the stored name" "^already stored: RF_KEY$" "$out"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE
 
+# round 4: a project folder with control characters is refused, never confused with a sibling
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/istore-r4"
+mkdir -p "$tmp/nlroot/d" "$tmp/nlroot/d"$'\n'
+out="$(cd "$tmp/nlroot/d"$'\n' && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set NL_K --stdin 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "root: non-git newline folder refused" "1" "$rc"
+check "root: refusal explains and quotes the path" "control characters; rename it: .*\\\\x0a" "$out"
+check "root: sibling not written" "" "$(ls -A "$tmp/nlroot/d")"
+check "root: newline folder not written" "" "$(ls -A "$tmp/nlroot/d"$'\n')"
+mkdir -p "$tmp/nlgit/d" "$tmp/nlgit/d"$'\n'; git init -q "$tmp/nlgit/d"$'\n'
+out="$(cd "$tmp/nlgit/d"$'\n' && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set NL_K --stdin 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "root: git newline folder refused" "1" "$rc"
+check "root: git sibling not written" "" "$(ls -A "$tmp/nlgit/d")"
+check "root: git newline folder has no manifest" "" "$(ls "$tmp/nlgit/d"$'\n'/.keel 2>/dev/null)"
+mkdir -p "$tmp/okroot"; out="$(cd "$tmp/okroot" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set OK_K --stdin 2>&1)"; rc=$?
+check_rc "root: a normal non-git folder still works" "0" "$rc"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE
+
 # nothing derived from any value in any output captured above
 leaked=
 for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "keel-b64:$(printf '%s' "$V2" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$V3" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$LONGU" | base64 | tr -d '\n')"; do

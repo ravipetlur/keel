@@ -50,8 +50,16 @@ ks_valid_name() {
   return 0
 }
 
+# The project root. Captured with a sentinel so a trailing newline can't be lost; a root with a
+# control byte is refused, so every `$(ks_root)` caller can trust the result.
 ks_root() {
-  git rev-parse --show-toplevel 2>/dev/null || pwd -P
+  local r
+  if r="$(git rev-parse --show-toplevel 2>/dev/null && printf x)"; then :
+  else r="$(pwd -P; printf x)"; fi
+  r="${r%x}"; r="${r%$'\n'}"
+  [ "$(printf '%s' "$r" | LC_ALL=C tr -d '\000-\037\177' | LC_ALL=C wc -c | tr -d ' ')" = "$(printf '%s' "$r" | LC_ALL=C wc -c | tr -d ' ')" ] \
+    || ks_die 1 "the project folder path has control characters; rename it: $(ks_quote "$r")"
+  printf '%s\n' "$r"
 }
 
 ks_sha256() { # stdin -> hex digest
