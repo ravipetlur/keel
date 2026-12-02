@@ -60,10 +60,30 @@ be_has_all() {
   done
 }
 
+# _w_label LABEL: its first 256 bytes, without a UTF-8 character cut in half at the end.
+_w_label() {
+  local s="${1:0:256}" b c=0 n drop=0 k
+  if [ "${#1}" -gt 256 ]; then
+    set -- $(printf '%s' "${s: -4}" | od -An -tu1 -v)   # the last bytes, as numbers
+    k=$#
+    while [ "$k" -ge 1 ]; do
+      eval "b=\${$k}"
+      if [ "$b" -ge 128 ] && [ "$b" -le 191 ] && [ "$c" -lt 3 ]; then c=$((c+1)); k=$((k-1)); continue; fi
+      if [ "$b" -ge 192 ]; then
+        n=2; [ "$b" -ge 224 ] && n=3; [ "$b" -ge 240 ] && n=4
+        [ $((c+1)) -lt "$n" ] && drop=$((c+1))
+      fi
+      break
+    done
+    s="${s:0:$((256-drop))}"
+  fi
+  printf '%s' "$s"
+}
+
 # be_put ACCOUNT LABEL; value on stdin. 0 ok, 1 error, 14 too big.
 be_put() {
   local acct="$1" lb vb resp
-  lb="$(printf '%s' "${2:0:256}" | _w_enc)"
+  lb="$(_w_label "$2" | _w_enc)"
   vb="$(cat; printf x)"; vb="${vb%x}"
   vb="$(printf '%s' "$vb" | _w_enc)"
   # the request travels on a pipe, never in argv (printf is a builtin)

@@ -289,6 +289,13 @@ for os in macos linux windows; do
     check_rc "$os: 250-char folder name stores" "0" "$rc"
     longkey="$(printf 'keel:%s' "$(libeval "$longd" 'ks_account API_KEY')" | od -An -tx1 -v | tr -d ' \n')"
     check "$os: label capped at 256" "^256$" "$(wc -c < "$KEEL_FAKE_STORE/$longkey.cred.label" | tr -d ' ')"
+    # the cap counts bytes, and never leaves half of a UTF-8 character at the end
+    cutd="$tmp/$(printf 'd%.0s' $(seq 240))éx"; git init -q "$cutd"
+    capin "$V4" ks "$cutd" set API_KEY --stdin
+    check_rc "$os: label cut inside a character stores" "0" "$rc"
+    cutkey="$(printf 'keel:%s' "$(libeval "$cutd" 'ks_account API_KEY')" | od -An -tx1 -v | tr -d ' \n')"
+    check "$os: label cut drops the partial character" "^255$" "$(wc -c < "$KEEL_FAKE_STORE/$cutkey.cred.label" | tr -d ' ')"
+    check "$os: label cut ends on a whole character" "d$" "$(cat "$KEEL_FAKE_STORE/$cutkey.cred.label")"
     skip_end
     for mode in silent verify-failed exception; do
       capin "$V1" env KEEL_FAKE_PS_MODE=$mode bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
