@@ -794,7 +794,7 @@ for os in macos linux windows; do
   for f in "$KEEL_FAKE_STORE"/*; do
     [ -e "$f" ] || continue
     case "$(basename "$f")" in
-      *"$(printf 'KEEL_DOCTOR_PROBE' | od -An -tx1 -v | tr -d ' \n')"*|*KEEL_DOCTOR_PROBE*) probe_left=left ;;
+      *"$(printf ':doctor-probe' | od -An -tx1 -v | tr -d ' \n')"*|*doctor-probe*) probe_left=left ;;
     esac
   done
   check "doctor $os: no probe left" "" "$probe_left"
@@ -821,6 +821,17 @@ check "doctor: no echoed argument" "" "$(printf '%s' "$out" | grep extra)"
 oddd="$tmp/doc space"; git init -q "$oddd"
 out="$(cd "$oddd" && "$ROOT/bin/keel-secret" doctor 2>&1)"
 check "doctor: odd folder quoted" "^project: 'doc space'$" "$out"
+# M1/M2: a probe that can't be deleted is reported; a user secret with the old probe name survives
+for os in macos linux; do
+  export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/doc-df-$os"
+  out="$(cd "$tmp/doc-p-$os" && env KEEL_FAKE_DEL_FAIL=1 "$ROOT/bin/keel-secret" doctor 2>&1)"; rc=$?
+  check_rc "doctor $os: undeletable probe exit 4" "4" "$rc"
+  check "doctor $os: undeletable probe reported" "^round trip: failed (probe not removed)$" "$out"
+  export KEEL_FAKE_STORE="$tmp/doc-us-$os"
+  printf 'userval-12345678' | (cd "$tmp/doc-p-$os" && "$ROOT/bin/keel-secret" set KEEL_DOCTOR_PROBE --stdin >/dev/null 2>&1)
+  (cd "$tmp/doc-p-$os" && "$ROOT/bin/keel-secret" doctor >/dev/null 2>&1)
+  check "doctor $os: user secret named KEEL_DOCTOR_PROBE survives" "same" "$(rt "$tmp/doc-p-$os" KEEL_DOCTOR_PROBE userval-12345678)"
+done
 unset KEEL_SECRET_OS KEEL_FAKE_STORE
 
 # install
@@ -857,6 +868,16 @@ check_rc "install: refuses a symlink" "1" "$rc"
 check "install: symlink target untouched" "^victim$" "$(cat "$tmp/victim")"
 cap env HOME="$ih" "$ROOT/bin/keel-secret" install extra
 check_rc "install: extra argument exit 2" "2" "$rc"
+# I1: the version decides, not the marketplace directory
+for mv in a-market:0.11.0 b-market:0.3.0; do
+  mk="${mv%%:*}"; vv="${mv#*:}"; mkdir -p "$icc/plugins/cache/$mk/keel/$vv/bin"
+  printf '#!/bin/sh\necho "%s-%s"\n' "$mk" "$vv" > "$icc/plugins/cache/$mk/keel/$vv/bin/keel-secret"; chmod 755 "$icc/plugins/cache/$mk/keel/$vv/bin/keel-secret"
+done
+rm -f "$ih/.local/bin/keel-secret"
+cap env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$ROOT/bin/keel-secret" install
+check "install: newest version wins across marketplaces" "^a-market-0.11.0$" "$(cd "$tmp" && env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$ih/.local/bin/keel-secret")"
+# M4: no temp file left when the install is interrupted or refused late
+check "install: no temp file left" "" "$(ls -A "$ih/.local/bin" | grep '^\.keel-secret\.')"
 # install needs no project: run from a folder with a control character in its name
 mkdir -p "$tmp/inl"$'\n'; rm -f "$ih/.local/bin/keel-secret"
 out="$(cd "$tmp/inl"$'\n' && env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$ROOT/bin/keel-secret" install 2>&1)"; rc=$?
