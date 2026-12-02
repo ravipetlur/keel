@@ -17,7 +17,8 @@ while IFS="$TAB" read -r op acct a b; do
       if [ "$size" -gt 2560 ]; then echo 'err too-big'
       else printf '%s' "$a" | base64 "$d" > "$f.label"; printf '%s' "$b" > "$f"; echo ok; fi ;;
     get) if [ -f "$f" ]; then echo "val $(cat "$f")"; else echo missing; fi ;;
-    del) if [ -f "$f" ]; then rm -f "$f" "$f.label"; echo ok; else echo missing; fi ;;
+    del) [ "${KEEL_FAKE_PS_MODE:-}" = del-failed ] && { echo 'err delete-failed-5'; continue; }
+         if [ -f "$f" ]; then rm -f "$f" "$f.label"; echo ok; else echo missing; fi ;;
     has) if [ -f "$f" ]; then echo yes; else echo no; fi ;;
     *) echo 'err unknown-op' ;;
   esac

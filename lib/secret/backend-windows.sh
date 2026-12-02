@@ -79,9 +79,11 @@ be_put() {
 }
 
 be_get() {
-  _w_batch get "$1" || return 1
-  case "${_W_R[0]}" in
-    "val "*) printf '%s' "${_W_R[0]#val }" | _w_dec ;;
+  local r
+  _w_batch get "$1" || { _W_R=(); return 1; }
+  r="${_W_R[0]}"; _W_R=()
+  case "$r" in
+    "val "*) printf '%s' "${r#val }" | _w_dec ;;
     *) return 1 ;;
   esac
 }
@@ -92,7 +94,7 @@ be_get_all() {
   KS_VAL=(); KS_HAS=()
   [ "$#" -gt 0 ] || return 0
   for a in "$@"; do KS_HAS[$i]=0; KS_VAL[$i]=; i=$((i+1)); done
-  _w_batch get "$@" || return 1
+  _w_batch get "$@" || { _W_R=(); return 1; }
   i=0
   for a in "$@"; do
     case "${_W_R[$i]}" in
@@ -103,5 +105,9 @@ be_get_all() {
   _W_R=()
 }
 
-# be_del ACCOUNT: 0 deleted, 1 missing or failed.
-be_del() { _w_batch del "$1" || return 1; [ "${_W_R[0]}" = ok ]; }
+# be_del ACCOUNT: 0 deleted, 1 missing, 2 failed (including no answer).
+be_del() {
+  _w_batch del "$1" || { _W_R=(); return 2; }
+  case "${_W_R[0]}" in ok) _W_R=(); return 0 ;; missing) _W_R=(); return 1 ;; esac
+  _W_R=(); return 2
+}

@@ -3,6 +3,8 @@
 # Values printable-ASCII are stored raw; anything else as "keel-b64:" + base64, because
 # `security -w` prints non-printable values as hex.
 
+if printf 'QQ==' | base64 -d >/dev/null 2>&1; then _M_D=-d; else _M_D=-D; fi
+
 be_label() { echo "macOS Keychain"; }
 
 be_ready() {
@@ -38,22 +40,22 @@ be_put() {
 }
 
 be_get() {
-  local out b d
+  local out b
   out="$(security find-generic-password -s keel -a "$1" -w 2>/dev/null)" || return 1
   case "$out" in
     keel-b64:*)
       b="${out#keel-b64:}"
-      if printf 'QQ==' | base64 -d >/dev/null 2>&1; then d=-d; else d=-D; fi
-      printf '%s' "$b" | base64 "$d" ;;
+      printf '%s' "$b" | base64 "$_M_D" ;;
     *) printf '%s' "$out" ;;
   esac
 }
 
-# be_del ACCOUNT: 0 deleted, 1 missing or failed, 10 blocked by the sandbox.
+# be_del ACCOUNT: 0 deleted, 1 missing, 2 failed, 10 blocked by the sandbox.
 be_del() {
-  local err
-  be_has "$1" || return 1
-  err="$(security delete-generic-password -s keel -a "$1" 2>&1 >/dev/null)" && return 0
+  local err rc
+  err="$(security delete-generic-password -s keel -a "$1" 2>&1 >/dev/null)"; rc=$?
+  [ "$rc" -eq 0 ] && return 0
   case "$err" in *"Operation not permitted"*) return 10 ;; esac
-  return 1
+  [ "$rc" -eq 44 ] && return 1
+  return 2
 }

@@ -27,7 +27,8 @@ be_put() {
 
 be_get() { secret-tool lookup service keel account "$1" 2>/dev/null; }
 
+# be_del ACCOUNT: 0 deleted, 1 missing, 2 failed.
 be_del() {
   be_has "$1" || return 1
-  secret-tool clear service keel account "$1" >/dev/null 2>&1
+  secret-tool clear service keel account "$1" >/dev/null 2>&1 || return 2
 }

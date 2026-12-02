@@ -216,6 +216,14 @@ for os in macos linux windows; do
   check "$os: list after rm" "^API_KEY  missing$" "$out"
   cap ks "$p" rm API_KEY
   check_rc "$os: rm again fails" "1" "$rc"
+  check "$os: rm missing says not set" "API_KEY is not set" "$out"
+  capin "$V4" ks "$p" set DELME --stdin
+  cap env KEEL_FAKE_DEL_FAIL=1 KEEL_FAKE_PS_MODE=del-failed bash -c 'cd "$1" && "$2" rm DELME' _ "$p" "$ROOT/bin/keel-secret"
+  check_rc "$os: failed delete exits 1" "1" "$rc"
+  check "$os: failed delete says could not remove" "could not remove DELME" "$out"
+  check "$os: failed delete kept item" "" "$(printf '%s' "$out" | grep 'not set')"
+  cap ks "$p" rm DELME
+  check "$os: rm after failed delete works" "^removed DELME$" "$out"
   # a refused manifest makes list fail
   git init -q "$tmp/lk-$os"; mkdir -p "$tmp/lk-$os/.keel"; : > "$tmp/lk-t-$os"; ln -s "$tmp/lk-t-$os" "$tmp/lk-$os/.keel/secrets"
   cap ks "$tmp/lk-$os" list
@@ -245,7 +253,10 @@ for os in macos linux windows; do
       check_rc "$os: helper $mode exits 1" "1" "$rc"
       check "$os: helper $mode no stored claim" "" "$(printf '%s' "$out" | grep stored)"
     done
-    check "$os: silent helper diagnosed" "the Windows store helper did not answer" "$(printf '%s' "$V1" | env KEEL_FAKE_PS_MODE=silent bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret" 2>&1)"
+    capin "$V1" env KEEL_FAKE_PS_MODE=silent bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
+    check "$os: silent helper diagnosed" "the Windows store helper did not answer" "$out"
+    cap env KEEL_FAKE_PS_MODE=silent bash -c 'cd "$1" && "$2" list' _ "$p" "$ROOT/bin/keel-secret"
+    check_rc "$os: silent helper makes list exit 1" "1" "$rc"
     check "$os: no heredoc or here-string in backend" "0" "$(grep -c '<<' "$ROOT/lib/secret/backend-windows.sh")"
   fi
 done
