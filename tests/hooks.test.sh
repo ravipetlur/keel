@@ -322,5 +322,80 @@ check "guard: off switch"              ''       "$(KEEL_SECRETS=off guard_bash '
 check "guard: unparseable payload"     ''       "$(printf 'not json' | guard)"
 check "guard: other tool ignored"      ''       "$(jq -cn '{tool_name:"Write",tool_input:{file_path:".env"}}' | guard)"
 
+# secrets-guard.sh, review round 1
+gd_env="$tmp/guard-env"; mkdir -p "$gd_env"; printf 'A=1\n' > "$gd_env/.env"; printf '# notes\n' > "$gd_env/notes.md"
+genv() { guard_bash "$1" "$gd_env"; }
+# I1: a search pattern is not a file name
+for c in 'grep -rn "process.env" src' 'rg process.env' 'rg -n "import.meta.env" src' 'grep -rn "\.env" src' \
+         'ag process.env' 'ack process.env src' 'grep -Ei "process.env" src' 'grep -A 3 .env src' 'egrep -n "\.env$" README.md'; do
+  check "guard: pattern not a path [$c]" '' "$(guard_bash "$c")"
+done
+check "guard: grep KEY .env still denied"  '"deny"' "$(guard_bash 'grep KEY .env')"
+check "guard: rg -e pat .env denied"       '"deny"' "$(guard_bash 'rg -e process.env .env')"
+check "guard: grep -e pat src ok"          ''       "$(guard_bash 'grep -e .env src')"
+check "guard: grep --regexp=pat .env"      '"deny"' "$(guard_bash 'grep --regexp=KEY .env')"
+check "guard: rg pattern then .env.local"  '"deny"' "$(guard_bash 'rg process.env .env.local')"
+# I2: globs, brace lists and literal glob patterns
+for c in 'cat .env*' 'grep API_KEY .env*' 'cat .e*' 'cat .en?' 'cat {.env,.env.local}' 'cat .[e]nv' 'cat .*' 'head *.env'; do
+  check "guard: glob read [$c]" '"deny"' "$(genv "$c")"
+done
+check "guard: glob literal, no such file" '"deny"' "$(guard_bash 'cat .env*')"
+check "guard: brace list, no such file"   '"deny"' "$(guard_bash 'cat {.env,.env.local}')"
+check "guard: ls .env* passes"            ''       "$(genv 'ls .env*')"
+check "guard: cat *.md passes"            ''       "$(genv 'cat *.md')"
+check "guard: cat * passes (no dotfiles)" ''       "$(genv 'cat *')"
+check "guard: cat .e* needs a match"      ''       "$(guard_bash 'cat .e*' "$gd_off")"
+check "guard: Grep glob .[e]nv"           '"deny"' "$(guard_grep '' '.[e]nv')"
+check "guard: Grep glob {.env,x}"         '"deny"' "$(guard_grep '' '{.env,x}')"
+check "guard: Grep glob *ENV*"            '"deny"' "$(guard_grep '' '**/*ENV*')"
+check "guard: Grep glob .env* example"    ''       "$(guard_grep '' '.env*.example')"
+check "guard: Grep glob reason has no path hint" 'matches files that hold secret values' "$(guard_grep '' '.env*')"
+check ".envrc: Read denied"               '"deny"' "$(guard_read '.envrc')"
+check ".envrc: Grep glob denied"          '"deny"' "$(guard_grep '' '.envrc')"
+check ".envrc: cat denied"                '"deny"' "$(guard_bash 'cat .envrc')"
+# I3: diff and friends
+check "guard: diff .env.example .env"     '"deny"' "$(guard_bash 'diff .env.example .env')"
+check "guard: git diff --no-index"        '"deny"' "$(guard_bash 'git diff --no-index .env.example .env')"
+check "guard: git show HEAD:.env"         '"deny"' "$(guard_bash 'git show HEAD:.env')"
+check "guard: git diff .env.example"      ''       "$(guard_bash 'git diff .env.example')"
+check "guard: git commit msg mentions .env" ''     "$(guard_bash 'git commit -m "remove .env from tracking"')"
+for c in 'comm .env x' 'join .env x' 'pr .env' 'rev .env' 'fmt .env' 'expand .env'; do
+  check "guard: reader [$c]" '"deny"' "$(guard_bash "$c")"
+done
+# input redirection
+check "guard: cat < .env"                 '"deny"' "$(guard_bash 'cat < .env')"
+check "guard: < .env cat"                 '"deny"' "$(guard_bash '< .env cat')"
+check "guard: <.env head"                 '"deny"' "$(guard_bash '<.env head -1')"
+check "guard: ./run.sh < .env.example"    ''       "$(guard_bash 'cat < .env.example')"
+# I4: store reads split across segments, and a label that starts with keel:
+check "guard: keychain, account via \$( )" '"deny"' "$(guard_bash 'security find-generic-password -s keel -a "$(cat .git/keel-project-id)/API_KEY" -w')"
+check "guard: keychain, -l label"         '"deny"' "$(guard_bash 'security find-generic-password -l "keel: API_KEY (proj)" -w')"
+check "guard: keychain, no -w is fine"    ''       "$(guard_bash 'security find-generic-password -s keel')"
+# minor
+check "guard: ps e"                       '"ask"'  "$(guard_bash 'ps e' "$gd_on")"
+check "guard: ps auxe"                    '"ask"'  "$(guard_bash 'ps auxe' "$gd_on")"
+check "guard: ps eauxww"                  '"ask"'  "$(guard_bash 'ps eauxww' "$gd_on")"
+for c in 'ps -u andrew' 'ps -C newrelic' 'ps -eww' 'ps aux' 'ps -ef'; do
+  check "guard: ps quiet [$c]" '' "$(guard_bash "$c" "$gd_on")"
+done
+check "guard: bare declare"               '"ask"'  "$(guard_bash 'declare' "$gd_on")"
+check "guard: bare typeset"               '"ask"'  "$(guard_bash 'typeset' "$gd_on")"
+check "guard: declare -p"                 '"ask"'  "$(guard_bash 'declare -p' "$gd_on")"
+check "guard: declare -x FOO=bar"         ''       "$(guard_bash 'declare -x FOO=bar' "$gd_on")"
+check "guard: declare -a list"            ''       "$(guard_bash 'declare -a list' "$gd_on")"
+# I5: heredoc bodies are data, and a long command is fast
+big=$(printf 'git commit -F - <<'"'"'EOF'"'"'\n'; i=0; while [ $i -lt 1000 ]; do printf 'line %d mentions env vars\n' $i; i=$((i+1)); done; printf 'cat .env\nEOF\n')
+TIMEFORMAT=%R; t=$( { time guard_bash "$big" "$gd_on" >"$tmp/big.out"; } 2>&1 )
+check "guard: 1000-line heredoc is fast"  'fast'   "$(awk -v t="$t" 'BEGIN{print (t<1) ? "fast" : "slow " t}')"
+check "guard: heredoc body not scanned"   ''       "$(cat "$tmp/big.out")"
+check "guard: heredoc <<-WORD body"       ''       "$(guard_bash $'cat <<-X\n\tcat .env\n\tX')"
+check "guard: heredoc double-quoted word" ''       "$(guard_bash $'cat <<"END"\ncat .env\nEND')"
+check "guard: after heredoc still scanned" '"deny"' "$(guard_bash $'cat <<EOF\nhi\nEOF\ncat .env')"
+check "guard: here-string is not heredoc" '"deny"' "$(guard_bash $'cat <<<foo\ncat .env')"
+# fail open without jq
+nojq=$(printf '{}' | env PATH=/nonexistent /bin/bash "$HOOKS/secrets-guard.sh"; echo "rc=$?")
+check "guard: no jq fails open"           'rc=0'   "$nojq"
+check "guard: no jq prints nothing"       'rc=0'   "$(printf '%s' "$nojq" | head -1)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
