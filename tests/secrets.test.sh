@@ -527,6 +527,67 @@ out="$(cd "$tmp/d-windows" && KEEL_FAKE_DIALOG=cancel "$ROOT/bin/keel-secret" se
 check_rc "dialog: stray argument exit 2" "2" "$rc"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL KEEL_FAKE_DIALOG
 
+# import (fakes only)
+IMPENV="$tmp/fixture.env"
+printf '%s\n' '# a comment' 'export A_KEY=SENTINELaaaa1111' 'B_KEY = "SENTINEL b # not comment"' "C_KEY='SENTINEL \$literal'" \
+  'D_KEY=SENTINELdddd # comment' 'PEM="-----BEGIN-----' 'SENTINELpem12345' '-----END-----"' 'bad-key=x' 'EMPTY=' 'A_KEY=SENTINELaaaa2222' > "$IMPENV"
+for os in macos linux windows; do
+  export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/istore-$os"
+  export KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+  rm -rf "$KEEL_FAKE_STORE"
+  git init -q "$tmp/i-$os"; p="$tmp/i-$os"
+  sum1="$(cksum < "$IMPENV")"
+  ks "$p" import "$IMPENV" > "$tmp/imp.out" 2> "$tmp/imp.err"; rc=$?; seen="$seen$(cat "$tmp/imp.out" "$tmp/imp.err")"
+  check_rc "import $os: exit 0" "0" "$rc"
+  check "import $os: A_KEY last wins" "same" "$(rt "$p" A_KEY SENTINELaaaa2222)"
+  check "import $os: B_KEY keeps # inside quotes" "same" "$(rt "$p" B_KEY 'SENTINEL b # not comment')"
+  check "import $os: C_KEY literal" "same" "$(rt "$p" C_KEY 'SENTINEL $literal')"
+  check "import $os: D_KEY comment cut" "same" "$(rt "$p" D_KEY SENTINELdddd)"
+  check "import $os: PEM multi-line" "same" "$(rt "$p" PEM $'-----BEGIN-----\nSENTINELpem12345\n-----END-----')"
+  check "import $os: warnings name lines" "line 9.*" "$(cat "$tmp/imp.err")"
+  check "import $os: warning for empty value line" "line 10" "$(cat "$tmp/imp.err")"
+  check "import $os: warnings carry no value or key" "" "$(grep -e SENTINEL -e 'bad-key' -e EMPTY "$tmp/imp.err")"
+  check "import $os: summary" "imported 5 secrets from $IMPENV: A_KEY, B_KEY, C_KEY, D_KEY, PEM" "$(cat "$tmp/imp.out")"
+  check "import $os: summary says file unchanged" "was not changed. You can delete it now." "$(cat "$tmp/imp.out")"
+  check "import $os: stdout has no stored lines" "" "$(grep '^stored' "$tmp/imp.out")"
+  check "import $os: file unchanged" "$sum1" "$(cksum < "$IMPENV")"
+  check "import $os: manifest has the 5 names" "A_KEY B_KEY C_KEY D_KEY PEM" "$(grep -v '^#' "$p/.keel/secrets" | tr '\n' ' ' | sed 's/ $//')"
+  check "import $os: no extra names" "" "$(grep -e EMPTY -e bad "$p/.keel/secrets")"
+  ks "$p" import "$tmp/no-such.env" >/dev/null 2>&1; check_rc "import $os: missing file exit 1" "1" "$?"
+  ks "$p" import >/dev/null 2>&1; check_rc "import $os: no file exit 2" "2" "$?"
+  ks "$p" import a b >/dev/null 2>&1; check_rc "import $os: extra arg exit 2" "2" "$?"
+  printf '# nothing\n\nbad-key=x\n' > "$tmp/none.env"
+  cap ks "$p" import "$tmp/none.env"
+  check_rc "import $os: nothing valid exit 1" "1" "$rc"
+  check "import $os: nothing valid message" "no secrets found in" "$out"
+  # CRLF, dash-leading name, control byte value, one-char secret
+  printf 'CR_KEY=SENTINELcrlf1234\r\nQ="SENTINELq1\r\nSENTINELq2"\r\nUS_KEY=SENTINEL\037x\nOK_KEY=SENTINELokok1234\n' > "$tmp/odd.env"
+  cap ks "$p" import "$tmp/odd.env"
+  check_rc "import $os: odd file exit 0" "0" "$rc"
+  check "import $os: CRLF value" "same" "$(rt "$p" CR_KEY SENTINELcrlf1234)"
+  check "import $os: CRLF multi-line" "same" "$(rt "$p" Q $'SENTINELq1\nSENTINELq2')"
+  check "import $os: 0x1F value skipped with line number" "line 4" "$out"
+  check "import $os: imported the rest" "imported 3 secrets" "$out"
+  mkdir -p "$tmp/idir-$os"; printf 'DASH_KEY=SENTINELdash1234\n' > "$tmp/idir-$os/x=y.env"
+  cap bash -c 'cd "$1/idir-$2" && "$3/bin/keel-secret" import x=y.env' _ "$tmp" "$os" "$ROOT"
+  check_rc "import $os: file named like an awk assignment" "0" "$rc"
+  # import stores the value only in the store: a second import changes nothing visible
+  cap ks "$p" import "$IMPENV"; check_rc "import $os: re-import exit 0" "0" "$rc"
+  check "import $os: re-import keeps manifest unique" "1" "$(grep -c '^A_KEY' "$p/.keel/secrets")"
+done
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/istore-sb"
+git init -q "$tmp/i-sb"
+cap env KEEL_FAKE_SANDBOX=1 bash -c 'cd "$1" && "$2" import "$3"' _ "$tmp/i-sb" "$ROOT/bin/keel-secret" "$IMPENV"
+check_rc "import: sandbox exit 3" "3" "$rc"
+check "import: sandbox machine line" "^keel-secret: needs-developer: sandbox$" "$(printf '%s\n' "$out" | grep needs-developer)"
+check "import: sandbox dev command" "keel-secret' *import\|keel-secret import" "$out"
+export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/istore-big" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+git init -q "$tmp/i-big"; printf 'BIG_KEY=%s\n' "$(printf 'ü%.0s' $(seq 1400))" > "$tmp/big.env"
+cap ks "$tmp/i-big" import "$tmp/big.env"
+check_rc "import: too large exit 1" "1" "$rc"
+check "import: too large message" "too large for" "$out"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
+
 # nothing derived from any value in any output captured above
 leaked=
 for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "keel-b64:$(printf '%s' "$V2" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$V3" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$LONGU" | base64 | tr -d '\n')"; do
