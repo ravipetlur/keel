@@ -122,6 +122,8 @@ case "$tool" in
     [ -n "$g_glob" ] && grep_glob_hit "$g_glob" && deny_glob "$g_glob"   # as given, and each piece
     for x in ${GG[@]+"${GG[@]}"}; do grep_glob_hit "$x" && deny_glob "$g_glob"; done
     [ "$g_mode" = content ] || exit 0     # content output gets rg's recursive check, at the end
+    # Claude Code splits on JavaScript whitespace, Unicode spaces too: keel models ASCII only, so it fails closed.
+    case "$g_glob" in *[![:ascii:]]*) decide deny "[keel secrets] The Grep glob $g_glob has a non-ASCII character, so keel can't tell how Claude Code splits it or which files it covers, and content output could print secret values from a dotenv file. Use an ASCII glob, or use output_mode files_with_matches." ;; esac
     [ "$GU" = 1 ] && decide deny "[keel secrets] The Grep glob $g_glob has unbalanced braces, so keel can't tell which files it covers, and content output could print secret values from a dotenv file. Fix the glob, or use output_mode files_with_matches."
     ;;
   Bash) [ -z "$cmd" ] && exit 0 ;;

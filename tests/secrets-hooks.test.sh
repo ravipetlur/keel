@@ -705,6 +705,10 @@ check "guard: Grep content, braces keep their commas [*.{ts,tsx},cfg/**]" '' "$(
 check "guard: Grep content, unbalanced braces [*.{ts, tsx}]" 'unbalanced braces' "$(guard_grepm '' '*.{ts, tsx}' content '' "$gd_cfg")"
 check "guard: Grep content, unbalanced braces [*.{ts]"      '"deny"' "$(guard_grepm src '*.{ts' content '' "$gd_cfg")"
 check "guard: Grep files_with_matches, unbalanced braces pass" ''   "$(guard_grepm '' '*.{ts, tsx}' files_with_matches '' "$gd_cfg")"
+# Claude Code splits on JavaScript whitespace, which includes Unicode spaces (NBSP here): a glob with a
+# non-ASCII byte fails closed in content mode
+check "guard: Grep content, glob with a Unicode space" 'non-ASCII character' "$(guard_grepm '' "*.ts$(printf '\302\240')cfg/**" content '' "$gd_cfg")"
+check "guard: Grep files_with_matches, glob with a Unicode space passes" '' "$(guard_grepm '' "*.ts$(printf '\302\240')cfg/**" files_with_matches '' "$gd_cfg")"
 # S40 (item 29): rg --glob-case-insensitive makes every -g/--glob an --iglob, wherever it stands
 check "guard: rg --glob-case-insensitive -g 'CFG/**'"   '"deny"' "$(gcfg "rg --glob-case-insensitive -g 'CFG/**' KEY")"
 check "guard: --glob-case-insensitive after the glob"   '"deny"' "$(gcfg "rg -g 'CFG/**' --glob-case-insensitive KEY")"
