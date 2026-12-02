@@ -504,12 +504,12 @@ check "guard: cat apps/*/.env (match)"        '"deny"' "$(genv 'cat apps/*/.env'
 check "guard: cat apps/*/.env (no match)"     '"deny"' "$(guard_bash 'cat apps/*/.env')"
 check "guard: cat apps/*/.e*"                 '"deny"' "$(genv 'cat apps/*/.e*')"
 check "guard: cat apps/*/README.md"           ''   "$(genv 'cat apps/*/README.md')"
-check "guard: cat */* with a .env below"      ''   "$(genv 'cat clean/*')"
+check "guard: cat clean/* (no dotenv inside)"  ''   "$(genv 'cat clean/*')"
 # S18: heredoc receivers
 check "guard: cat <<EOF | /bin/bash"          '"deny"' "$(guard_bash $'cat <<\'EOF\' | /bin/bash\ncat .env\nEOF')"
 check "guard: cat <<EOF | env bash"           '"deny"' "$(guard_bash $'cat <<\'EOF\' | env bash\ncat .env\nEOF')"
 check "guard: cat <<EOF | \"bash\""           '"deny"' "$(guard_bash $'cat <<\'EOF\' | "bash"\ncat .env\nEOF')"
-check "guard: cat <<EOF | sed"                '"deny"' "$(guard_bash $'cat <<\'EOF\' | xargs sh -c\ncat .env\nEOF')"
+check "guard: cat <<EOF | xargs sh -c"            '"deny"' "$(guard_bash $'cat <<\'EOF\' | xargs sh -c\ncat .env\nEOF')"
 check "guard: cat > notes.md <<EOF"           ''   "$(guard_bash $'cat > notes.md <<\'EOF\'\ncat .env\nEOF')"
 check "guard: git commit -F - <<EOF"          ''   "$(guard_bash $'git commit -F - <<\'EOF\'\ncat .env\nEOF')"
 check "guard: cat <<EOF | tee x.md"           ''   "$(guard_bash $'cat <<\'EOF\' | tee x.md\ncat .env\nEOF')"
@@ -564,6 +564,78 @@ big3=$(i=0; while [ $i -lt 3000 ]; do printf 'echo "line %d with some text; and 
 TIMEFORMAT=%R; t=$( { time guard_bash "$big3" "$gd_on" >"$tmp/big3.out"; } 2>&1 )
 check "guard: 3000-line quoted command is fast" 'fast' "$(awk -v t="$t" 'BEGIN{print (t<2) ? "fast" : "slow " t}')"
 check "guard: 3000-line quoted, no output"    ''   "$(cat "$tmp/big3.out")"
+
+# secrets-guard.sh, review round 4
+mkdir -p "$gd_env/apps2"; printf 'K=2\n' > "$gd_env/apps2/prod.env"; printf 'K=3\n' > "$gd_env/apps2/.envrc"
+# I1: narrowed recursive searches pass
+check "guard: grep -rn --include=*.ts ."      ''   "$(genv 'grep -rn "API_KEY" --include="*.ts" .')"
+check "guard: grep -r --include=*.ts apps"    ''   "$(genv 'grep -r --include=*.ts KEY apps')"
+check "guard: grep --include value form"      ''   "$(genv 'grep -rn --include "*.ts" KEY .')"
+check "guard: rg --hidden -g *.ts"            ''   "$(genv "rg --hidden -g '*.ts' KEY")"
+check "guard: --include with a dotenv glob"   '"deny"' "$(genv 'grep -r --include="*.ts" --include=".env*" KEY .')"
+# M1: glob search paths are expanded
+check "guard: grep -rn KEY apps/*"            '"deny"' "$(genv 'grep -rn KEY apps/*')"
+check "guard: grep -rn KEY clean/*"           ''   "$(genv 'grep -rn KEY clean/*')"
+check "guard: grep -rn KEY */ (root .env)"    ''   "$(genv 'grep -rn KEY clean src')"
+# M2: pruned find
+gd_nm="$tmp/guard-nm"; mkdir -p "$gd_nm/node_modules/pkg" "$gd_nm/src" "$gd_nm/build"
+printf 'K=1\n' > "$gd_nm/node_modules/pkg/.env"; printf 'K=1\n' > "$gd_nm/build/.env"
+check "guard: dotenv under node_modules is pruned" '' "$(guard_bash 'grep -rn KEY .' "$gd_nm")"
+(cd "$gd_nm/node_modules" && i=0 && while [ $i -lt 2000 ]; do d="d$i"; mkdir -p "$d" && : > "$d/a.js" && : > "$d/b.js" && : > "$d/c.js" && : > "$d/e.js" && : > "$d/f.js" && : > "$d/g.js" && : > "$d/h.js" && : > "$d/i.js" && : > "$d/j.js"; i=$((i+1)); done)
+TIMEFORMAT=%R; t=$( { time guard_bash 'grep -rn KEY .' "$gd_nm" >"$tmp/nm.out"; } 2>&1 )
+check "guard: grep -r over a 20k-entry node_modules is fast" 'fast' "$(awk -v t="$t" 'BEGIN{print (t<0.2) ? "fast" : "slow " t}')"
+check "guard: -R follows links (find -L runs)"  ''   "$(guard_bash 'grep -Rn KEY src' "$gd_nm")"
+# M3: quote state does not leak out of a scanned heredoc body
+check "guard: node <<EOF apostrophe"          '"deny"' "$(guard_bash $'node <<\'EOF\'\n// don\'t panic\nEOF\ncat .env')"
+check "guard: psql <<EOF apostrophe"          '"deny"' "$(guard_bash $'psql <<\'EOF\'\n-- it\'s a comment\nEOF\ncat .env')"
+check "guard: cat <<EOF | sed apostrophe"     '"deny"' "$(guard_bash $'cat <<\'EOF\' | sed s/a/b/\nit\'s here\nEOF\ncat .env')"
+# M4: rg only denies what it would really read
+check "guard: rg -u KEY"                      ''   "$(genv 'rg -u KEY')"
+check "guard: rg -g*.ts KEY"                  ''   "$(genv 'rg -g*.ts KEY')"
+check "guard: rg -tlua KEY"                   ''   "$(genv 'rg -tlua KEY')"
+check "guard: rg -u -u KEY"                   '"deny"' "$(genv 'rg -u -u KEY')"
+check "guard: rg --no-ignore KEY"             '"deny"' "$(genv 'rg --no-ignore KEY')"
+check "guard: rg --hidden KEY (not ignored)"  '"deny"' "$(genv 'rg --hidden KEY')"
+gd_ig="$tmp/guard-ig"; mkdir -p "$gd_ig"; git -C "$gd_ig" init -q; printf '.env\n' > "$gd_ig/.gitignore"; printf 'K=1\n' > "$gd_ig/.env"
+check "guard: rg --hidden KEY (gitignored)"   ''   "$(guard_bash 'rg --hidden KEY' "$gd_ig")"
+check "guard: grep -r still denies gitignored" '"deny"' "$(guard_bash 'grep -rn KEY .' "$gd_ig")"
+# M5: git log options that print no patch
+for c in 'git log -S KEY -- .env' 'git log -G KEY -- .env' 'git log --diff-filter=A --name-only -- .env' 'git log -M --name-only -- .env' 'git log -SKEY --oneline -- .env'; do
+  check "guard: safe git log [$c]" '' "$(guard_bash "$c")"
+done
+check "guard: git log reason names the path"  'config/.env.local' "$(guard_bash 'git log -p -- config/.env.local')"
+# M8: the suggested exclusions work
+check "guard: reason suggests all three excludes" "--exclude='\*.env'" "$(genv 'grep -rn KEY .')"
+check "guard: suggested grep excludes pass"   ''   "$(genv "grep -rn --exclude='.env*' --exclude='*.env' --exclude='.envrc' KEY .")"
+check "guard: suggested rg excludes pass"     ''   "$(genv "rg --hidden -g '!.env*' -g '!*.env' KEY .")"
+check "guard: only .env* leaves prod.env"     '"deny"' "$(genv "grep -rn --exclude='.env*' KEY apps2")"
+# S24: quiet flags are single-dash bundles; long options and attached values do not count
+check "guard: grep --color=always KEY .env"   '"deny"' "$(genv 'grep --color=always KEY .env')"
+check "guard: grep --line-number KEY .env"    '"deny"' "$(genv 'grep --line-number KEY .env')"
+check "guard: grep -eclient .env"             '"deny"' "$(genv 'grep -eclient .env')"
+check "guard: grep -nq KEY .env"              ''   "$(genv 'grep -nq KEY .env')"
+check "guard: grep --quiet KEY .env"          ''   "$(genv 'grep --quiet KEY .env')"
+# S25: -d recurse
+check "guard: grep -d recurse"                '"deny"' "$(genv 'grep -d recurse KEY .')"
+check "guard: grep -drecurse"                 '"deny"' "$(genv 'grep -drecurse KEY .')"
+check "guard: grep --directories=recurse"     '"deny"' "$(genv 'grep --directories=recurse KEY .')"
+check "guard: grep -d skip"                   ''   "$(genv 'grep -d skip KEY clean')"
+# S26: exclusions compare case-sensitively
+check "guard: --exclude=.ENV* does not cover .env" '"deny"' "$(genv "grep -rn --exclude='.ENV*' KEY apps")"
+# Promoted: substitutions keep the surrounding word
+check "guard: cat \"\$(git rev-parse --show-toplevel)/.env\"" '"deny"' "$(guard_bash 'cat "$(git rev-parse --show-toplevel)/.env"')"
+check "guard: cat \"\$(pwd)/.env\""           '"deny"' "$(guard_bash 'cat "$(pwd)/.env"')"
+check "guard: grep KEY \"\$(dirname \"\$0\")/.env\"" '"deny"' "$(guard_bash 'grep KEY "$(dirname "$0")/.env"')"
+check "guard: cat <(echo) .env"               '"deny"' "$(guard_bash 'cat <(echo) .env')"
+check "guard: backtick path word"             '"deny"' "$(guard_bash 'cat `pwd`/.env')"
+check "guard: substitution + example passes"  ''   "$(guard_bash 'cat "$(pwd)/.env.example"')"
+check "guard: echo \$(pwd) passes"            ''   "$(guard_bash 'echo "root: $(pwd)"')"
+check "guard: bash -c cat .env"               '"deny"' "$(guard_bash 'bash -c "cat .env"')"
+check "guard: sh -c 'cat .env'"               '"deny"' "$(guard_bash "sh -c 'cat .env'")"
+check "guard: bash -lc chained"               '"deny"' "$(guard_bash 'bash -lc "ls && cat .env"')"
+check "guard: bash -c env asks"               '"ask"'  "$(guard_bash 'bash -c "env"' "$gd_on")"
+check "guard: bash -c ls passes"              ''   "$(guard_bash 'bash -c "ls -la"')"
+check "guard: bash script.sh passes"          ''   "$(guard_bash 'bash script.sh')"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
