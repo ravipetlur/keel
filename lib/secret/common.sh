@@ -2,7 +2,7 @@
 # Shared helpers for keel-secret: project identity, manifest, errors.
 # Sourced by bin/keel-secret after it sets KS_HOME. Must stay bash 3.2 compatible.
 KS_WARNS=; IMP_WARN=; KS_STORED=   # import's pending output; never inherited from the environment
-KS_ROOT_C=; KS_ID_C=               # the root and project id, once worked out; never inherited either
+KS_ROOT_C=; KS_ID_C=; KS_W_ERR=     # the root and project id, once worked out, and doctor's helper log; never inherited
 
 # keel-secret works on bytes (values, notes, paths), so bash and every tool it runs for that (awk, sed,
 # tr, cut, wc, grep) use the C locale: byte counts, byte ranges, byte-exact masking. Under a UTF-8
@@ -186,7 +186,13 @@ ks_manifest_add() { # name, [note]
       printf '%s\n' "# To set one, ask the agent (it opens a password prompt) or run: keel-secret set NAME"
     } 2>/dev/null > "$file" || ks_die 1 "can't write $(ks_quote "$file")"
   fi
-  awk -v n="$name" '{sub(/\r$/,"")} $1==n{f=1} END{exit !f}' "$file" && return 0
+  # A name already listed keeps its line: a --note never writes over the committed note.
+  if awk -v n="$name" '{sub(/\r$/,"")} $1==n{f=1} END{exit !f}' "$file"; then
+    if [ -n "$note" ] && [ "$(ks_manifest_note "$name")" != "$note" ]; then
+      printf 'keel-secret: %s is already in .keel/secrets; its note was kept (edit the file to change it)\n' "$name" >&2
+    fi
+    return 0
+  fi
   if [ -s "$file" ] && [ "$(tail -c1 "$file" | od -An -tx1 | tr -d ' \n')" != 0a ]; then
     printf '\n' >> "$file"
   fi

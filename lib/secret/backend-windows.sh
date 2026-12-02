@@ -17,11 +17,12 @@ be_ready() {
   return 4
 }
 
-# _w_ps: requests on stdin, responses on stdout.
+# _w_ps: requests on stdin, responses on stdout. The helper's stderr is dropped, except that doctor sets
+# KS_W_ERR to a file to show why the helper failed to run (load errors; doctor sends only its probe).
 _w_ps() {
   local f="$KS_HOME/lib/secret/store.ps1"
   if command -v cygpath >/dev/null 2>&1; then f="$(cygpath -w "$f")"; fi
-  ks_user_locale "$(_w_exe)" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$f" 2>/dev/null
+  ks_user_locale "$(_w_exe)" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$f" 2>"${KS_W_ERR:-/dev/null}"
 }
 
 _w_enc() { base64 | tr -d '\n'; }

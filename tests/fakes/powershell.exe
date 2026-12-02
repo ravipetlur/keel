@@ -7,6 +7,10 @@ mkdir -p "$store"
 printf '%s\n' "${LC_ALL-unset}" > "$store/locale"   # the locale keel ran the store tool in
 echo "call $*" >> "$store/calls"
 [ "${KEEL_FAKE_PS_MODE:-}" = silent ] && exit 0
+if [ "${KEEL_FAKE_PS_MODE:-}" = load-error ]; then   # what PowerShell prints when policy blocks the script
+  printf '\r\nFile C:\\keel\\store.ps1 cannot be loaded because running scripts is disabled on this system.\r\n    + CategoryInfo          : SecurityError\r\n' >&2
+  exit 1
+fi
 if printf 'QQ==' | base64 -d >/dev/null 2>&1; then d=-d; else d=-D; fi
 TAB=$'\t'
 while IFS="$TAB" read -r op acct a b; do

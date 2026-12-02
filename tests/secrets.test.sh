@@ -244,6 +244,18 @@ for os in macos linux windows; do
   done
   capin $'abcdefgh\n\n' ks "$p" set TRIM --stdin
   check "$os: trailing newline stripped" "same" "$(rt "$p" TRIM abcdefgh)"
+  # M4: CRLF line ends (a file saved on Windows) are stripped like newlines; a lone CR stays
+  capin $'abcdefgh1\r\n' ks "$p" set CRLF_K --stdin
+  check "$os: trailing CRLF stripped" "same" "$(rt "$p" CRLF_K abcdefgh1)"
+  capin $'abcdefgh2\r\n\r\n\n' ks "$p" set CRLF_K --stdin
+  check "$os: several trailing CRLFs stripped" "same" "$(rt "$p" CRLF_K abcdefgh2)"
+  capin $'abcdefgh3\r' ks "$p" set CRLF_K --stdin
+  check "$os: a lone trailing CR is kept" "same" "$(rt "$p" CRLF_K $'abcdefgh3\r')"
+  # M1: list in a project with no manifest says so
+  git init -q "$tmp/nm-$os"
+  cap ks "$tmp/nm-$os" list
+  check_rc "$os: list with no manifest exit 0" "0" "$rc"
+  check "$os: list with no manifest says so" "^no \.keel/secrets in .*nm-$os$" "$out"
   capin $'\n' ks "$p" set EMPTY --stdin
   check_rc "$os: empty refused" "1" "$rc"
   capin abc ks "$p" set SHORT --stdin
@@ -265,6 +277,15 @@ for os in macos linux windows; do
   cap ks "$p" list
   check "$os: newline note adds no name" "" "$(printf '%s\n' "$out" | grep '^INJECTED')"
   check "$os: newline note kept as one line" "^NOTED  set  # x INJECTED$" "$out"
+  # M5: --note on a name already in the manifest keeps the manifest's note, and says so
+  capin "$V4" ks "$p" set NOTED --stdin --note "a new note"
+  check_rc "$os: --note on an existing name exit 0" "0" "$rc"
+  check "$os: --note on an existing name says the note was kept" "^keel-secret: NOTED is already in .keel/secrets; its note was kept (edit the file to change it)$" "$out"
+  check "$os: --note on an existing name keeps the old note" "^NOTED  *# x INJECTED$" "$(cat "$p/.keel/secrets")"
+  capin "$V4" ks "$p" set NOTED --stdin --note "x INJECTED"
+  check "$os: the same note again says nothing" "" "$(printf '%s' "$out" | grep 'note was kept')"
+  capin "$V4" ks "$p" set NOTED --stdin
+  check "$os: no --note says nothing" "" "$(printf '%s' "$out" | grep 'note was kept')"
   capin "$V4" ks "$p" set LONGNOTE --stdin --note "$(printf 'n%.0s' $(seq 500))"
   check_rc "$os: set LONGNOTE exit" "0" "$rc"
   cap ks "$p" list
@@ -856,6 +877,17 @@ for os in macos linux windows; do
   cap ks "$p" import "$longd/a.env"
   check "import $os: long path shown in full" "imported 1 secret from $longabs/a.env: LONGP_KEY" "$out"
   check "import $os: long path in delete line" "^$longabs/a.env was not changed. You can delete it now.$" "$out"
+  # M3: ${...} and $NAME in unquoted and double-quoted values are stored as written, with a warning
+  printf '%s\n' 'REF_A=postgres://${DB_USER}:pw@h/db' 'REF_B="$HOME/SENTINELdir"' "REF_C='\${KEPT}literal'" 'REF_D="a\$bSENTINELc"' 'REF_E=plainSENTINELvalue' > "$tmp/ref.env"
+  cap ks "$p" import "$tmp/ref.env"
+  check_rc "import $os: references exit 0" "0" "$rc"
+  check "import $os: \${...} unquoted warns by line" 'line 1: contains a ${...} or $NAME reference; stored as written, not expanded' "$out"
+  check "import $os: \$NAME double-quoted warns by line" 'line 2: contains a ${...} or $NAME reference' "$out"
+  check "import $os: single quotes and \\\$ do not warn" "" "$(printf '%s\n' "$out" | grep -e 'line 3:' -e 'line 4:' -e 'line 5:')"
+  check "import $os: reference warnings carry no value" "" "$(printf '%s\n' "$out" | grep '^keel-secret: line' | grep -e SENTINEL -e DB_USER -e HOME -e REF_)"
+  check "import $os: reference stored as written" "same" "$(rt "$p" REF_A 'postgres://${DB_USER}:pw@h/db')"
+  check "import $os: \$NAME stored as written" "same" "$(rt "$p" REF_B '$HOME/SENTINELdir')"
+  check "import $os: references still imported, file deletable" "You can delete it now" "$out"
 done
 export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/istore-sb"
 git init -q "$tmp/i-sb"
@@ -1054,6 +1086,16 @@ check_rc "doctor linux: headless dialog alone still exit 0" "0" "$rc"
 git init -q "$tmp/doc-none"
 out="$(cd "$tmp/doc-none" && "$ROOT/bin/keel-secret" doctor 2>&1)"
 check "doctor: no manifest" "^manifest: none$" "$out"
+# M7: doctor shows the first line of what the Windows helper printed when it failed to run
+export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/doc-ps" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+out="$(cd "$tmp/doc-none" && KEEL_FAKE_PS_MODE=load-error "$ROOT/bin/keel-secret" doctor 2>&1)"; rc=$?
+check_rc "doctor windows: helper that can't load exit 4" "4" "$rc"
+check "doctor windows: helper that can't load, round trip failed" "^round trip: failed$" "$out"
+check "doctor windows: shows the helper's first error line" "^helper error: File C:.keel.store.ps1 cannot be loaded because running scripts is disabled on this system.$" "$out"
+check "doctor windows: helper error line has no control bytes" "0" "$(printf '%s\n' "$out" | grep '^helper error' | LC_ALL=C grep -c '[^ -~]')"
+out="$(cd "$tmp/doc-none" && "$ROOT/bin/keel-secret" doctor 2>&1)"
+check "doctor windows: no helper error line when it works" "" "$(printf '%s\n' "$out" | grep '^helper error')"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
 out="$(cd "$tmp/doc-none" && "$ROOT/bin/keel-secret" doctor extra 2>&1)"; rc=$?
 check_rc "doctor: extra argument exit 2" "2" "$rc"
 check "doctor: no echoed argument" "" "$(printf '%s' "$out" | grep extra)"

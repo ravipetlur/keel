@@ -11,6 +11,9 @@ function emit(name, val) { printf "%s%s%s%s", name, US_CH, val, RS_CH }
 
 function warn(n, msg) { emit("", "Wline " n ": " msg); SKIPPED++ }
 
+# A note about an entry that was stored all the same (not counted as skipped).
+function note(n, msg) { emit("", "Wline " n ": " msg) }
+
 function stop(n) {
   emit("", "Wstopped at line " n ": unbalanced quote; nothing after it was imported")
   if (!skip) SKIPPED++   # an invalid key was already counted
@@ -41,6 +44,7 @@ function feed(s,   i, c, len, out) {
       else out = out "\\" c
       escp = 0
     } else if (c == "\\") escp = 1
+    else if (c == "$" && substr(s, i + 1, 1) ~ /[{A-Za-z_]/) { REF = 1; out = out c }
     else if (c == "\"") { DEC = DEC out; return i }
     else out = out c
   }
@@ -54,6 +58,8 @@ function store(n, key, val) {
   if (index(val, RS_CH) || index(val, US_CH)) { warn(n, "value contains a control character that keel-secret cannot import, skipped"); return }
   if (!(key in VAL)) ORDER[++COUNT] = key
   VAL[key] = val
+  # dotenv-expand, Vite and Compose would expand these; keel stores the text as written
+  if (REF) note(n, "contains a ${...} or $NAME reference; stored as written, not expanded")
 }
 
 # A quoted value just closed at index at of s: only whitespace or a # comment may follow.
@@ -88,7 +94,7 @@ stopped { next }
   if (key !~ /^[A-Z_][A-Z0-9_]*$/) { warn(NR, "invalid name, skipped"); skip = 1 }
   c = substr(rest, 1, 1)
   if (c == "'" || c == "\"") {
-    q = c; startn = NR; DEC = ""; escp = 0
+    q = c; startn = NR; DEC = ""; escp = 0; REF = 0
     rest = substr(rest, 2)
     at = feed(rest)
     if (at) finish(at, rest)
@@ -99,6 +105,7 @@ stopped { next }
   # Unquoted: ends at the first # that follows whitespace (or starts the value).
   if (c == "#") rest = ""
   else if (match(rest, /[ \t]#/)) rest = substr(rest, 1, RSTART - 1)
+  REF = (rest ~ /\$[{A-Za-z_]/)
   store(NR, key, trim(rest))
 }
 
