@@ -6,10 +6,13 @@
 set -uo pipefail
 export LC_ALL=C   # match bytes: the ranges below must not follow a UTF-8 locale's collation order
 
-[ "${KEEL_SECRETS:-}" = "off" ] && exit 0
-command -v jq >/dev/null 2>&1 || exit 0
+# Off, or no jq: nothing to do. stdin is still read, so the writer never hits a closed pipe.
+[ "${KEEL_SECRETS:-}" = "off" ] && { cat >/dev/null 2>&1; exit 0; }
+command -v jq >/dev/null 2>&1 || { cat >/dev/null 2>&1; exit 0; }
 
 prompt=$(jq -r '.prompt // empty' 2>/dev/null) || exit 0
+# Native jq.exe (Windows) ends each line in CRLF. A CR becomes a newline: still a boundary before a key.
+case "$prompt" in *$'\r'*) prompt=$(printf '%s' "$prompt" | tr '\r' '\n') ;; esac
 [ -n "$prompt" ] || exit 0
 case "$prompt" in *'#allow-secret'*) exit 0 ;; esac
 

@@ -891,5 +891,35 @@ check "paste: AWS example key passes"          ''                   "$(paste_hoo
 check "paste: real AWS key after the example"  'an AWS access key'  "$(paste_hook "example $k_awsx, mine is $k_aws")"
 
 
+
+# Follow-up F1: native jq.exe (Windows) ends every line in CRLF. Through a jq that does the same, neither
+# hook may fail open, and a heredoc's terminator must still match.
+crlf="$tmp/crlf-jq"; mkdir -p "$crlf"; realjq=$(command -v jq)
+cat > "$crlf/jq" <<EOF
+#!/usr/bin/env bash
+# jq as Windows' native jq.exe writes: every line ends in CRLF
+set -o pipefail
+"$realjq" "\$@" | awk '{ printf "%s\r\n", \$0 }'
+EOF
+chmod +x "$crlf/jq"
+check "crlf jq: the fake writes CRLF" '\\r' "$(printf '{"a":"x"}' | "$crlf/jq" -r .a | od -c)"
+gcrlf() { printf '%s' "$1" | jq -Rsc --arg d "$(wpath "${2:-$gd_off}")" '{tool_name:"Bash",tool_input:{command:.},cwd:$d}' | PATH="$crlf:$PATH" "$HOOKS/secrets-guard.sh"; }
+hcrlf() { PATH="$crlf:$PATH" "$HOOKS/secrets-guard.sh"; }
+pcrlf() { jq -cn --arg p "$1" '{hook_event_name:"UserPromptSubmit",prompt:$p}' | PATH="$crlf:$PATH" "$HOOKS/secrets-paste.sh"; }
+check "crlf jq: Read .env denied"           '"deny"' "$(jq -cn --arg d "$(wpath "$gd_off")" '{tool_name:"Read",tool_input:{file_path:".env"},cwd:$d}' | hcrlf)"
+check "crlf jq: Grep glob .env* denied"     '"deny"' "$(jq -cn --arg d "$(wpath "$gd_off")" '{tool_name:"Grep",tool_input:{pattern:"K",glob:".env*"},cwd:$d}' | hcrlf)"
+check "crlf jq: Grep content reads cfg/prod.env" '"deny"' "$(jq -cn --arg d "$(wpath "$gd_cfg")" '{tool_name:"Grep",tool_input:{pattern:"K",output_mode:"content"},cwd:$d}' | hcrlf)"
+check "crlf jq: cat .env denied"            '"deny"' "$(gcrlf 'cat .env')"
+check "crlf jq: cat .env on a second line"  '"deny"' "$(gcrlf $'echo hi\ncat .env')"
+check "crlf jq: heredoc body still data"    ''       "$(gcrlf $'git commit -F - <<\'EOF\'\ncat .env\nEOF')"
+check "crlf jq: env asks in a manifest repo" '"ask"' "$(gcrlf 'env' "$gd_on")"
+check "crlf jq: grep -rn reads .env"        '"deny"' "$(gcrlf 'grep -rn KEY .' "$gd_env")"
+check "crlf jq: rg --hidden skips the gitignored .env" '' "$(gcrlf 'rg --hidden KEY' "$gd_ig")"
+check "crlf jq: ls passes"                  ''       "$(gcrlf 'ls -la')"
+check "crlf jq: the decision is valid JSON" '^deny$' "$(gcrlf 'cat .env' | jq -r '.hookSpecificOutput.permissionDecision')"
+check "crlf jq: paste blocks a key"         'a GitHub token' "$(pcrlf "line one"$'\n'"key: $k_gh")"
+check "crlf jq: paste passes plain text"    ''       "$(pcrlf $'please refactor\nthe parser')"
+check "paste: a key after a lone CR still blocks" 'a GitHub token' "$(paste_hook "see"$'\r'"$k_gh")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

@@ -11,8 +11,9 @@ set -f                       # never glob-expand words from the command
 export LC_ALL=C              # bytes, not characters: ranges, case folding and awk never depend on the locale
 shopt -s nocasematch         # every case/[[ ]] match below ignores case
 
-[ "${KEEL_SECRETS:-}" = "off" ] && exit 0
-command -v jq >/dev/null 2>&1 || exit 0
+# Off, or no jq: no opinion. stdin is still read, so whoever writes the payload never hits a closed pipe.
+[ "${KEEL_SECRETS:-}" = "off" ] && { cat >/dev/null 2>&1; exit 0; }
+command -v jq >/dev/null 2>&1 || { cat >/dev/null 2>&1; exit 0; }
 
 decide() {
   jq -cn --arg d "$1" --arg r "$2" \
@@ -26,6 +27,10 @@ input=$(cat)
 fields=$(printf '%s' "$input" | jq -r '([.tool_name // "", .tool_input.file_path // "", .tool_input.path // "",
   .tool_input.glob // "", .tool_input.output_mode // "", .tool_input.type // "", .cwd // ""]
   | map(tostring | gsub("[\u0001-\u001f]"; " ")) | .[]), (.tool_input.command // ""), "#"' 2>/dev/null) || exit 0
+# Native jq.exe (Windows) ends every line it writes in CRLF: without this, the tool would be "Bash\r"
+# and nothing would match. The fields' own CRs already became spaces; dropping a CR the command
+# held is harmless here.
+case "$fields" in *$'\r') fields=$(printf '%s' "$fields" | tr -d '\r') ;; esac
 nl=$'\n'
 tool=${fields%%"$nl"*};   fields=${fields#*"$nl"}
 f_path=${fields%%"$nl"*}; fields=${fields#*"$nl"}
