@@ -53,10 +53,18 @@ add() {
 }
 case "${1:-}" in
   -i)
+    # Like the real tool, read at most 4095 bytes per line; the rest runs as a separate (bogus) command.
+    LC_ALL=C; rc=0
     while IFS= read -r line; do
-      tokenize "$line" || { echo 'security: parse error: unbalanced quote' >&2; exit 1; }
-      [ "${TOK[0]:-}" = add-generic-password ] && add "${TOK[@]:1}"
+      while :; do
+        cur="${line:0:4095}"; line="${line:4095}"
+        tokenize "$cur" || { echo 'security: parse error: unbalanced quote' >&2; rc=1; }
+        if [ "${TOK[0]:-}" = add-generic-password ]; then add "${TOK[@]:1}"
+        elif [ -n "${TOK[0]:-}" ]; then rc=1; fi
+        [ -n "$line" ] || break
+      done
     done
+    exit $rc
     ;;
   add-generic-password) shift; add "$@" ;;
   find-generic-password)

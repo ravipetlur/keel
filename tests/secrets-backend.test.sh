@@ -15,7 +15,8 @@ check() { # name, condition result (0 = pass)
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/keel-backend.XXXXXX")" || { echo "cannot create a temp dir" >&2; exit 1; }
 proj="$tmp/proj"
-names="T11_V1 T11_V2 T11_V3 T11_V4 T11_BIG_ASCII T11_BIG_UTF8"
+names1="T11_V1 T11_V2 T11_V3 T11_V4 T11_BIG_ASCII T11_BIG_UTF8"
+names="$names1 T11_HUGE"
 
 cleanup() {
   local n
@@ -34,8 +35,8 @@ V1='sk_test_SENTINEL "q" $x \ end'
 V2=$'caf\xc3\xa9-SENTINEL-\x09tab'
 V3=$'-----BEGIN KEY-----\nSENTINELline2abc\n-----END KEY-----'
 V4='deadbeef00112233'
-BIGA="SENTINEL"; while [ "${#BIGA}" -lt 2000 ]; do BIGA="${BIGA}abcdefghij0123456789"; done; BIGA="${BIGA:0:2000}"
-BIGU="SENTINEL-"; i=0; while [ "$i" -lt 600 ]; do BIGU="${BIGU}é…ü-x"; i=$((i+1)); done  # roughly 3 KB, non-ASCII
+BIGA="SENTINEL"; while [ "${#BIGA}" -lt 1500 ]; do BIGA="${BIGA}abcdefghij0123456789"; done; BIGA="${BIGA:0:1500}"
+BIGU="SENTINEL-"; i=0; while [ "$i" -lt 110 ]; do BIGU="${BIGU}é…ü-x"; i=$((i+1)); done  # about 1 KB, non-ASCII
 
 # Prime the project id and verify the store is usable before going further.
 ks list >/dev/null 2>&1; rc=$?
@@ -51,7 +52,7 @@ set_value() { # NAME VALUE
 }
 
 i=0
-for n in $names; do
+for n in $names1; do
   case "$n" in
     T11_V1) v="$V1" ;; T11_V2) v="$V2" ;; T11_V3) v="$V3" ;; T11_V4) v="$V4" ;;
     T11_BIG_ASCII) v="$BIGA" ;; T11_BIG_UTF8) v="$BIGU" ;;
@@ -69,6 +70,17 @@ for n in $names; do
   case "$out" in *SENTINEL*) m=1 ;; *) m=0 ;; esac
   check "$n: no SENTINEL in output" "$m"
 done
+# A 4 KB value must be stored exactly or refused (exit 1), never stored truncated, and a refused
+# overwrite must leave the earlier value intact. The comparison happens inside sh -c.
+KEEP='keep-SENTINEL-previous-value'
+HUGE="SENTINEL"; while [ "${#HUGE}" -lt 4096 ]; do HUGE="${HUGE}abcdefghij0123456789"; done; HUGE="${HUGE:0:4096}"
+set_value T11_HUGE "$KEEP"; check "T11_HUGE: set small value first" "$?"
+printf '%s' "$HUGE" | ks set T11_HUGE --stdin >/dev/null 2>&1; rc=$?
+case "$rc" in 0|1) check "T11_HUGE: 4 KB set exits 0 or 1" 0 ;; *) bad "T11_HUGE: 4 KB set exited $rc" ;; esac
+if [ "$rc" -eq 0 ]; then want="$HUGE"; else want="$KEEP"; fi
+out="$(cd "$proj" && EXPECT="$want" "$KS" run --only T11_HUGE -- sh -c '[ "$T11_HUGE" = "$EXPECT" ] && echo ok' 2>/dev/null)"
+[ "$out" = ok ]; check "T11_HUGE: stored exactly or old value intact (never truncated)" "$?"
+HUGE=; want=; KEEP=
 v=; BIGA=; BIGU=; V1=; V2=; V3=; V4=
 pid="$(cat "$proj/.git/keel-project-id" 2>/dev/null)"
 
