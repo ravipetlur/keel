@@ -1,6 +1,6 @@
 # Secrets
 
-keel keeps a project's API keys, tokens and connection strings in your operating system's credential store. The agent uses them by name. Their values never enter the chat, the model's context, or a file keel writes.
+keel keeps a project's API keys, tokens and connection strings in your operating system's credential store. The agent uses them by name. Their values are kept out of the chat, the model's context and the files keel writes. [What it doesn't stop](#what-it-doesnt-stop) lists the ways a value can still get through.
 
 It works with no keel task open.
 
@@ -57,7 +57,15 @@ Where the value comes from, in order:
 2. Your terminal: a hidden prompt.
 3. The agent's shell, which has no terminal: a password dialog that shows the name, the project and the `--why` text. It gives up after five minutes.
 
-Names follow environment-variable rules: capitals, digits and underscores, not starting with a digit. An empty value is refused. A value under 8 characters is stored, with a warning that it won't be masked. `set` adds the name to `.keel/secrets` (`--note` becomes its comment) and prints `stored NAME in <store> (<project>)`. It never prints the value, or anything derived from it.
+Names follow environment-variable rules: capitals, digits and underscores, not starting with a digit. Trailing newlines are removed, and so are trailing CRLF line ends (a file saved on Windows). An empty value is refused. A value under 8 characters is stored, with a warning that it won't be masked. `set` never prints the value, or anything derived from it.
+
+`set` adds the name to `.keel/secrets`, with `--note` as its comment, and prints:
+
+```
+stored STRIPE_SECRET_KEY in macOS Keychain (keel: STRIPE_SECRET_KEY (my-project))
+```
+
+The part in parentheses is the item's label in the store. If the name is already in `.keel/secrets`, its line stays as it is: a different `--note` doesn't replace the committed note, and `set` says so. Edit the file to change a note.
 
 ### list
 
@@ -65,7 +73,7 @@ Names follow environment-variable rules: capitals, digits and underscores, not s
 keel-secret list
 ```
 
-Shows each name in the manifest, whether it is set, and its note. It never shows values.
+Shows each name in the manifest, whether it is set, and its note. It never shows values. In a project with no manifest it prints `no .keel/secrets in <folder>`.
 
 ### rm
 
@@ -81,7 +89,9 @@ Deletes the stored value. The name stays in the manifest, because the project st
 keel-secret import .env
 ```
 
-Reads a dotenv file (`KEY=VALUE`, `export` prefixes, quotes, quoted multi-line values, comments), stores each value, adds the names to the manifest, and prints the names it imported. It never changes or deletes the source file. Delete it yourself when you're done. The agent may run `import`, because values go from the file to the store and never through output.
+Reads a dotenv file (`KEY=VALUE`, `export` prefixes, quotes, quoted multi-line values, comments), stores each value, adds the names to the manifest, and prints the names it imported. It never changes or deletes the source file. It says you can delete the file only when every entry in it was stored and read back from the store; otherwise it says which entries were skipped, or stops and lists what was already stored. The agent may run `import`, because values go from the file to the store and never through output.
+
+Values are stored as written. A `${DB_USER}` or `$HOME` in an unquoted or double-quoted value is not expanded the way dotenv-expand, Vite or Docker Compose would, so `import` warns about each such line, by line number only. Single-quoted values and `\$` never warn.
 
 ### run
 
@@ -90,7 +100,9 @@ keel-secret run -- npm test
 keel-secret run --only STRIPE_SECRET_KEY -- node scripts/charge.js
 ```
 
-Without `--only`, every name in the manifest is injected. If any are missing, `run` lists them with their `set` commands and exits 3 before running anything. Output is masked line by line, stdout and stderr separately, and the command's exit code is passed through. The command gets no terminal.
+Without `--only`, every name in the manifest is injected. If any are missing, `run` lists them with their `set` commands and exits 3 before running anything. Use `--only` when the command needs just some of them. With no names at all (no manifest, or an empty one, and no `--only`), `run` exits 2.
+
+Output is masked line by line, stdout and stderr separately, and the command's exit code is passed through. The command's stdout and stderr are pipes to keel's masker, not a terminal, so interactive programs see no terminal there; stdin is passed through unchanged. If whatever reads `run`'s output stops early (`| head`), that is not a masking failure, whether or not SIGPIPE is ignored. The command runs in your own locale.
 
 ### doctor
 
@@ -98,7 +110,7 @@ Without `--only`, every name in the manifest is injected. If any are missing, `r
 keel-secret doctor
 ```
 
-Prints the backend in use, whether the store is ready, a round trip with a throwaway item, whether a dialog can open, and where the manifest is. The round trip reads `not run (store not ready)` when the store isn't ready, and `blocked by sandbox` inside Claude Code's sandbox.
+Prints the backend in use, whether the store is ready, a round trip with a throwaway item, whether a dialog can open, and where the manifest is. The round trip reads `not run (store not ready)` when the store isn't ready, and `blocked by sandbox` inside Claude Code's sandbox. On Windows, when the round trip fails, a `helper error:` line shows the first line PowerShell printed, for example an execution policy that blocks the store helper.
 
 ### install
 
@@ -116,7 +128,7 @@ Every message addressed to you prints the full current command, so things work w
 |---|---|
 | 0 | Done |
 | 1 | Error |
-| 2 | Usage error |
+| 2 | Usage error, or `run` with no names to inject |
 | 3 | Needs the developer |
 | 4 | Store unavailable. Run `keel-secret doctor` |
 
@@ -124,7 +136,7 @@ Exit 3 first prints `keel-secret: needs-developer: <reason>`, then the command f
 
 | Reason | Meaning |
 |---|---|
-| `sandbox` | Claude Code's sandbox blocked the write or the dialog |
+| `sandbox` | Claude Code's sandbox blocked a write (a value, a removal, or the project id on first use) or the dialog |
 | `headless` | No terminal and no dialog is possible |
 | `cancelled` | You closed the dialog |
 | `timeout` | The dialog waited five minutes |
@@ -135,12 +147,13 @@ Exit 3 first prints `keel-secret: needs-developer: <reason>`, then the command f
 `.keel/secrets` lives at the top of the project and is committed. One name per line, with an optional note:
 
 ```
-# Names only. Each developer's values live in their own OS keychain.
-STRIPE_SECRET_KEY    # Stripe test-mode key for local checkout
-DATABASE_URL         # local Postgres
+# Secrets this project needs. Names only; each developer's values live in their own OS keychain.
+# To set one, ask the agent (it opens a password prompt) or run: keel-secret set NAME
+STRIPE_SECRET_KEY            # Stripe test-mode key for local checkout
+DATABASE_URL                 # local Postgres
 ```
 
-Every `set` and `import` adds the name. The guards never block reading it.
+keel writes the first two lines when it creates the file. Every `set` and `import` adds the name. The guards never block reading it.
 
 The project id that ties a name to your stored value is local. In git it is a random id kept at `<git common dir>/keel-project-id`. It is never committed, so a clone doesn't share values, and a cloned repo can't pick up another project's keys. Worktrees of one repo share it. Outside git it is a hash of the folder path. Values are per project: a key used in two projects is set in each.
 
@@ -150,7 +163,7 @@ The project id that ties a name to your stored value is local. In git it is a ra
 |---|---|---|
 | macOS | Keychain, through `security` | Nothing |
 | Windows | Credential Manager, through PowerShell | Git Bash, which keel's hooks already need |
-| Linux | Secret Service (GNOME Keyring or KWallet), through `secret-tool` | `libsecret-tools`, and a running, unlocked keyring |
+| Linux | Secret Service (GNOME Keyring or KWallet), through `secret-tool` | `libsecret-tools`, and a running, unlocked keyring. For the password dialog: `zenity` or `kdialog`, and `DISPLAY` or `WAYLAND_DISPLAY` set; otherwise `set` from the agent exits 3 `headless` |
 
 On Linux, `doctor` says what is missing. A sandbox that blocks D-Bus shows up as exit 4 (store unavailable), not as exit 3 `sandbox`. keel never falls back to an unencrypted store.
 
@@ -171,7 +184,8 @@ Claude Code's sandbox is off by default. When it is on:
 | Action | Inside the sandbox |
 |---|---|
 | `list`, `run` (reads) | Work |
-| `set`, `import` (writes) | Fail with exit 3 `sandbox` |
+| `set`, `import`, `rm` (writes) | Fail with exit 3 `sandbox` |
+| The first command in a repo, which creates the project id | Fails with exit 3 `sandbox` |
 | Password dialogs | Fail with exit 3 `sandbox` (macOS blocks them) |
 
 The agent then retries the same command once outside the sandbox, which goes through your normal permission prompt.
@@ -182,7 +196,7 @@ Neither hook needs a keel task to be open. Both are described in [Hooks](hooks.m
 
 | Hook | Runs | Does |
 |---|---|---|
-| `secrets-guard` | Before Bash, Read and Grep | Denies `.env` reads and direct reads of the store. Asks before an environment dump, only in a repo with `.keel/secrets` |
+| `secrets-guard` | Before Bash, Read and Grep | Denies reading dotenv files (`.env`, `.env.*`, `*.env`, `.envrc`, `.envrc.*`, but not `.env.example` and other templates) and direct reads of the store. Asks before an environment dump, only in a repo with `.keel/secrets` |
 | `secrets-paste` | When you send a message | Blocks a message that contains a key |
 
 `KEEL_SECRETS=off` turns off both. Put it in the `env` block of your Claude Code settings.
@@ -200,8 +214,12 @@ The guard and the paste hook are string matching, like [`careful`](hooks.md#care
 | Not caught: a shell loop reads it | `while read l; do …; done < .env` |
 | Not caught: the name is built or changed first | `cd sub && cat .e*`, or a symlink to a dotenv under another name |
 | Not caught: search options that follow links or come from config | `rg -L`, or options set in a `RIPGREP_CONFIG_PATH` file |
-| Not caught: a search deeper than 4 levels | `grep -r` of a tree with a dotenv five folders down |
+| Not caught: a search deeper than 4 levels, or inside `node_modules`, `.git`, `vendor` or `.venv` below the folder searched | `grep -r` of a tree with a dotenv five folders down |
+| Not caught: a command that prints values it loaded from a dotenv or the environment | `npm run env`, `docker compose config`, `source .env && echo $API_KEY` |
 | Blocked more than needed (the safe direction) | `rg TODO $(git diff --name-only)` in a repo with a non-hidden `.env`-style file that isn't gitignored |
+| Blocked more than needed: a folder you name that git ignores | `rg --hidden KEY dist` with `dist/` gitignored is denied even when every dotenv inside is gitignored by a rule of its own |
+| Blocked more than needed: Grep tool globs keel can't split for sure | In `content` mode, a glob with unbalanced braces or a non-ASCII character is denied |
+| Blocked more than needed: a hidden dotenv and the Grep tool | In `content` mode, a hidden, non-ignored `.env` counts as searched |
 
 A recursive search that would read a dotenv file is denied unless an exclude covers it. The deny message shows how: `--exclude='.env*' --exclude='*.env'`, or for rg `-g '!.env*' -g '!*.env'`.
 
@@ -216,6 +234,7 @@ It matches well-known key formats: Anthropic, OpenAI, GitHub, AWS, Slack, Stripe
 | Class | Example |
 |---|---|
 | Blocked by mistake | A long hyphenated phrase that starts with `sk-` and contains a digit, such as a project name with a year in it |
+| Not caught on purpose | An AWS key id ending in `EXAMPLE`, as in AWS's documentation |
 | Not caught | An Anthropic or OpenAI key with no digit in it, or any value with no known format |
 
 ### run and masking
@@ -227,10 +246,11 @@ It matches well-known key formats: Anthropic, OpenAI, GitHub, AWS, Slack, Stripe
 | Total size | The Linux environment limit (128 KB) caps the combined size of the secrets that can be masked |
 | Background children | `run` waits for descendants that still hold stdout or stderr, so a program that daemonizes looks hung |
 | Supervisors | A supervisor that sends TERM only to `keel-secret`'s own PID waits for the child. Signal the process group instead |
+| Ctrl-C on Windows | Unverified. Git Bash emulates signals and process groups, and INT or TERM sent to a `run` hung in CI, so those tests are skipped there. Check it by hand |
 
 ## What was checked
 
-CI runs the secrets tests on macOS, Linux and Windows, against each OS's real store. Some parts can't run in CI because they need a person.
+CI runs the secrets tests on macOS, Linux and Windows, against each OS's real store, and runs the hook tests on all three (on Windows, `tests/secrets.test.sh` runs them). The suites run under a UTF-8 locale. Some parts can't run in CI because they need a person: the dialogs, the hidden prompt, and Ctrl-C during `run` on Windows.
 
 <!-- MANUAL-CHECK --> The hidden terminal prompt, the macOS password dialog and the Windows password dialog were checked by hand on <DATE>.
 

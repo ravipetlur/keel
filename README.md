@@ -56,7 +56,7 @@ The full design (event types, the fields the tracker stores, the claim rules, wh
 
 ## Secrets
 
-keel keeps a project's API keys and tokens in your OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service). The agent runs commands with `keel-secret run -- <cmd>`: values go into that command's environment and are masked in its output, so they never reach the model. Two hooks catch the common accidents, pasting a key into the chat and reading `.env`. It's meant for accidents, not a hijacked agent. See [Secrets](docs/secrets.md).
+keel keeps a project's API keys and tokens in your OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service). The agent runs commands with `keel-secret run -- <cmd>`: values go into that command's environment and are masked in its output, so they are kept out of the model's context. Two hooks catch the common accidents, pasting a key into the chat and reading `.env`. It's meant for accidents, not a hijacked agent. See [Secrets](docs/secrets.md).
 
 ```bash
 keel-secret set STRIPE_SECRET_KEY    # hidden prompt, or a password dialog

@@ -71,9 +71,9 @@ The whole design is in [How keel tracks agent work](tracking.md).
 
 | Denied | Asks you first |
 |---|---|
-| Reading a dotenv file (`.env`, `.env.*`, `*.env`, except `.example`, `.sample`, `.template`, `.dist`, `.defaults`) | Printing the environment: bare `env` or `printenv`, `export -p`, `declare -x`, bare `set`, `ps e`, `/proc/*/environ` |
-| A recursive search that would reach a dotenv file, unless an exclude covers it | |
-| Reading a stored value directly: `security find-generic-password … -w`, `secret-tool lookup`, PowerShell reading a `keel:` credential | |
+| Reading a dotenv file (`.env`, `.env.*`, `*.env`, `.envrc`, `.envrc.*`, except `.example`, `.sample`, `.template`, `.dist`, `.defaults`) | Printing the environment: `env` with no command after it, any `printenv`, `export -p`, `declare -x` or `-p`, bare `set`, `ps e` or `ps -E`, `/proc/*/environ` |
+| A recursive search that would read a dotenv file, unless an exclude covers it: `grep -r`, `rg` (following its hidden, gitignore, glob and type rules), and the Grep tool when its output mode is `content` | |
+| Reading a stored value directly: `security find-generic-password … -w` or `-g`, `security dump-keychain -d`, `secret-tool lookup` or `search` naming keel's items, and running keel's own Windows store helper (`store.ps1`) from PowerShell | |
 
 The environment-dump prompts run only in a repo that has a `.keel/secrets` manifest. The denials run everywhere. A denial points to `keel-secret import` and `keel-secret run`.
 
@@ -83,7 +83,7 @@ This is string matching, like `careful`. It catches accidents and is not a secur
 
 **Runs:** when you send a message, in every session. It needs no keel task.
 
-It blocks a message that contains a well-known key format: Anthropic, OpenAI, GitHub, AWS, Slack, Stripe, Google, or a private key block. The block message names the kind of key, never the key, and says how to store it with `keel-secret set`. Add `#allow-secret` anywhere in the message to send it anyway.
+It blocks a message that contains a well-known key format: Anthropic, OpenAI, GitHub, AWS, Slack, Stripe, Google, or a private key block. AWS's documentation key, which ends in `EXAMPLE`, passes. The block message names the kind of key, never the key, and gives the full `keel-secret set NAME` command, with the plugin's absolute path, to store it from your terminal. Add `#allow-secret` anywhere in the message to send it anyway.
 
 Claude Code may already have saved the message to local history, so rotate a live key.
 
@@ -101,6 +101,6 @@ For track alone, set `KEEL_TRACK=off` (no logging at all) or `KEEL_TRACK_GATE=of
 tests/hooks.test.sh
 ```
 
-This feeds sample commands and edits to each hook and checks its decision. Add a case there whenever you change a pattern.
+This feeds sample commands and edits to each hook and checks its decision. The secrets hooks' cases live in `tests/secrets-hooks.test.sh`, which `hooks.test.sh` runs, and which `tests/secrets.test.sh` runs on Windows. It includes a check that compares the guard with ripgrep on one fixture for many everyday `rg` commands and Grep tool inputs. Add a case whenever you change a pattern.
 
 Next: [Debugging](debugging.md).
