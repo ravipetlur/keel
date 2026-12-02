@@ -21,17 +21,22 @@ decide() {
 }
 
 input=$(cat)
-# tool, file_path, path, glob, cwd (control characters dropped, one per line), then the raw command.
+# tool, file_path, path, glob, Grep's output_mode and type, cwd (control characters dropped, one per
+# line), then the raw command.
 fields=$(printf '%s' "$input" | jq -r '([.tool_name // "", .tool_input.file_path // "", .tool_input.path // "",
-  .tool_input.glob // "", .cwd // ""] | map(gsub("[\u0001-\u001f]"; " ")) | .[]), (.tool_input.command // ""), "#"' 2>/dev/null) || exit 0
+  .tool_input.glob // "", .tool_input.output_mode // "", .tool_input.type // "", .cwd // ""]
+  | map(tostring | gsub("[\u0001-\u001f]"; " ")) | .[]), (.tool_input.command // ""), "#"' 2>/dev/null) || exit 0
 nl=$'\n'
 tool=${fields%%"$nl"*};   fields=${fields#*"$nl"}
 f_path=${fields%%"$nl"*}; fields=${fields#*"$nl"}
 g_path=${fields%%"$nl"*}; fields=${fields#*"$nl"}
 g_glob=${fields%%"$nl"*}; fields=${fields#*"$nl"}
+g_mode=${fields%%"$nl"*}; fields=${fields#*"$nl"}
+g_type=${fields%%"$nl"*}; fields=${fields#*"$nl"}
 cwd=${fields%%"$nl"*};    cmd=${fields#*"$nl"}
 cmd=${cmd%"$nl#"}            # drop the sentinel line (command-less payloads would shift fields)
 [ -n "$cwd" ] || cwd=$PWD
+case "${OSTYPE:-}" in msys*|cygwin*) cwd=${cwd//\\//}; g_path=${g_path//\\//} ;; esac   # Git Bash: C:\x\y is C:/x/y
 
 # dotenv basename: .env, .env.*, *.env, .envrc, .envrc.*; templates (.example .sample .template .dist .defaults) are fine
 is_dotenv() {
@@ -94,11 +99,10 @@ case "$tool" in
   Grep)
     [ -n "$g_path" ] && is_dotenv "$g_path" && deny_dotenv "$g_path"
     [ -n "$g_glob" ] && grep_glob_hit "$g_glob" && deny_glob "$g_glob"
-    exit 0 ;;
-  Bash) ;;
+    [ "$g_mode" = content ] || exit 0 ;;   # content output gets rg's recursive check, at the end
+  Bash) [ -z "$cmd" ] && exit 0 ;;
   *) exit 0 ;;
 esac
-[ -z "$cmd" ] && exit 0
 
 # The env-dump ask applies only where the project keeps a .keel/secrets manifest.
 has_manifest() {
@@ -113,10 +117,11 @@ skipwords=" { } ! then do else if elif while until "
 mk=$'\017'                   # segment from a heredoc body given to a non-shell interpreter
 pm=$'\021'                   # segment whose stdin is a pipe
 sb=$'\020'                   # stands for a command substitution inside a word
+st=$'\023'                   # stands for $(git rev-parse --show-toplevel) inside a word
 ic=$'\022'                   # marks an rg --iglob value (compared case-insensitively)
 
 
-globs=(); excl=(); excld=(); incl=(); tnames=(); tnots=(); tadd=()
+globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=()
 # A path argument that aims at a dotenv file. Literal checks happen now; globs are queued.
 check_one() {
   local a=$1
@@ -171,46 +176,133 @@ exists_dotenv() {
 deny_search() {
   decide deny "[keel secrets] This search would read $1, which holds secret values. Exclude dotenv files: grep --exclude='.env*' --exclude='*.env' --exclude='.envrc' (or rg -g '!.env*' -g '!*.env'), or run commands with: keel-secret run -- <cmd>"
 }
-# Does an include or exclude glob match a file the search found? Case-sensitive, {a,b} lists expand.
-#   inc/exc, grep: the base name. inc, rg: the base name for a glob without a slash, else the path.
-#   exc, rg: the same, tried on the file and on each directory above it (an excluded directory
-#   excludes what is under it). dir (grep --exclude-dir): any directory the path runs through.
-glob_cover() {  # tool, glob, base name, path, mode (inc, exc or dir); called with nocasematch off
-  local g=$2 pre rest items post cand p c r
+# grep's --include, --exclude and --exclude-dir: does a glob match a file the search found?
+# Case-sensitive, {a,b} lists expand. inc/exc: the base name. dir: any directory the path runs through.
+glob_cover() {  # glob, base name, path, mode (inc, exc or dir); called with nocasematch off
+  local g=$1 pre rest items post cand p c
   case "$g" in
-    "$ic"*)        # --iglob: the same match, ignoring case
-      shopt -s nocasematch; glob_cover "$1" "${g#"$ic"}" "$3" "$4" "$5"; r=$?; shopt -u nocasematch
-      return $r ;;
     *\{*,*\}*)
       pre=${g%%\{*}; rest=${g#*\{}; items=${rest%%\}*}; post=${rest#*\}}
       local IFS=,; local cands=($items)
-      for cand in ${cands[@]+"${cands[@]}"}; do glob_cover "$1" "$pre$cand$post" "$3" "$4" "$5" && return 0; done
+      for cand in ${cands[@]+"${cands[@]}"}; do glob_cover "$pre$cand$post" "$2" "$3" "$4" && return 0; done
       return 1 ;;
   esac
-  if [ "$5" = dir ]; then
-    p=${4%/*}; [ "$p" = "$4" ] && return 1
+  if [ "$4" = dir ]; then
+    p=${3%/*}; [ "$p" = "$3" ] && return 1
     local IFS=/
     for c in $p; do case "$c" in $g) return 0 ;; esac; done
     return 1
   fi
-  if [ "$1" = rg ]; then
-    p=$4; g=${g%/}
-    while :; do
-      case "$g" in
-        */*) case "$p" in ${g#/}) return 0 ;; esac
-             case "$g" in '**/'*) case "${p##*/}" in ${g#'**/'}) return 0 ;; esac ;; esac ;;
-        *) case "${p##*/}" in $g) return 0 ;; esac ;;
-      esac
-      [ "$5" = exc ] || return 1
-      case "$p" in */*) p=${p%/*} ;; *) return 1 ;; esac
-    done
-  fi
-  case "$3" in $g) return 0 ;; esac
+  case "$2" in $g) return 0 ;; esac
   return 1
 }
+# rg's -g, --glob and --iglob globs follow gitignore rules (ripgrep's ignore crate):
+#   - the last glob that matches a path decides, and a leading "!" ignores what it matches;
+#   - a glob with a slash is matched against the path from cwd, one without against the base name;
+#   - "*" and "?" never match "/", "**/" spans zero or more folders, "/**" is everything inside;
+#   - a trailing "/" matches folders only.
+# A file a glob whitelists is read whatever its hidden or ignore status; once any glob whitelists,
+# a file no glob matches is skipped. A folder no glob matches keeps the usual hidden and ignore rules.
+rg_xlate() {  # glob → RX (an extglob pattern), RA (1: match the whole path), RD (1: folders only)
+  local g=$1 i=0 n c out="" br=0 j
+  RD=0; RA=0
+  case "$g" in */) RD=1; while [ "${g%/}" != "$g" ]; do g=${g%/}; done ;; esac
+  case "$g" in */*) RA=1 ;; esac
+  g=${g#/}
+  n=${#g}
+  while [ $i -lt $n ]; do
+    c=${g:$i:1}
+    case "$c" in
+      '*')
+        if [ "${g:$i:2}" = '**' ]; then
+          if { [ $i -eq 0 ] || [ "${g:$((i-1)):1}" = / ]; }; then
+            if [ "${g:$((i+2)):1}" = / ]; then out="$out?(*/)"; i=$((i+3)); continue; fi
+            if [ $((i+2)) -eq $n ]; then out="$out*"; i=$((i+2)); continue; fi
+          fi
+          out="$out*([!/])"; i=$((i+2)); continue
+        fi
+        out="$out*([!/])" ;;
+      '?') out="$out[!/]" ;;
+      '[')
+        j=$((i+1))
+        case "${g:$j:1}" in '!'|'^') j=$((j+1)) ;; esac
+        [ "${g:$j:1}" = ']' ] && j=$((j+1))
+        while [ $j -lt $n ] && [ "${g:$j:1}" != ']' ]; do j=$((j+1)); done
+        if [ $j -lt $n ]; then out="$out${g:$i:$((j-i+1))}"; i=$((j+1)); continue; fi
+        out="$out\\[" ;;
+      '{') out="$out@("; br=$((br+1)) ;;
+      ',') if [ $br -gt 0 ]; then out="$out|"; else out="$out,"; fi ;;
+      '}') if [ $br -gt 0 ]; then out="$out)"; br=$((br-1)); else out="$out}"; fi ;;
+      '\') out="$out\\${g:$((i+1)):1}"; i=$((i+2)); continue ;;
+      '('|')'|'|'|'@'|'+'|'!') out="$out\\$c" ;;
+      *) out="$out$c" ;;
+    esac
+    i=$((i+1))
+  done
+  RX=$out
+}
+rg_prep() {  # the command's rg globs, in order → rgx rga rgd rgn rgc; rgwl=1 when one whitelists
+  local x g k=0
+  rgx=(); rga=(); rgd=(); rgn=(); rgc=(); rgwl=0
+  for x in ${rglobs[@]+"${rglobs[@]}"}; do
+    g=$x; rgc[$k]=0; rgn[$k]=0
+    case "$g" in "$ic"*) rgc[$k]=1; g=${g#"$ic"} ;; esac
+    case "$g" in '!'*) rgn[$k]=1; g=${g#!} ;; *) rgwl=1 ;; esac
+    rg_xlate "$g"; rgx[$k]=$RX; rga[$k]=$RA; rgd[$k]=$RD
+    k=$((k+1))
+  done
+}
+rg_ovr() {  # path from cwd, is_dir (1/0) → RO: W (a glob whitelists it), I (a glob ignores it) or N
+  local k=0 p r
+  RO=N
+  shopt -s extglob
+  while [ $k -lt ${#rgx[@]} ]; do
+    if [ "${rgd[$k]}" = 0 ] || [ "$2" = 1 ]; then
+      p=$1; [ "${rga[$k]}" = 1 ] || p=${p##*/}
+      r=1
+      if [ "${rgc[$k]}" = 1 ]; then shopt -s nocasematch; case "$p" in ${rgx[$k]}) r=0 ;; esac; shopt -u nocasematch
+      else case "$p" in ${rgx[$k]}) r=0 ;; esac; fi
+      if [ $r -eq 0 ]; then if [ "${rgn[$k]}" = 1 ]; then RO=I; else RO=W; fi; fi
+    fi
+    k=$((k+1))
+  done
+  shopt -u extglob
+}
+rg_rel() { RP=${1#./}; case "$RP" in "$cwd"/*) RP=${RP#"$cwd"/} ;; esac; }   # as rg matches globs
+# Would rg read this file? Sets RB=1 when a glob whitelists it: then ignore rules don't apply to the
+# file, only to the folders above it that no glob whitelists (RANC lists them, each ending in /).
+# Hidden folders were pruned by find unless a glob may whitelist one; they are checked here then.
+rg_reads() {  # file as find printed it, its root ("" if unknown)
+  local f=$1 r=$2 dirs c a fo rt=0 oi=$IFS
+  RB=0; RANC=
+  if [ ${#rgx[@]} -gt 0 ]; then
+    rg_rel "$f"; rg_ovr "$RP" 0; fo=$RO
+    [ "$fo" = I ] && return 1
+    [ "$fo" = N ] && [ $rgwl -eq 1 ] && return 1
+    dirs=; [ -n "$r" ] && case "${f#"$r"/}" in */*) dirs=${f#"$r"/}; dirs=${dirs%/*} ;; esac
+    a=$r; IFS=/
+    for c in $dirs; do
+      a=$a/$c; rg_rel "$a"; rg_ovr "$RP" 1
+      [ "$RO" = I ] && { IFS=$oi; return 1; }
+      [ "$RO" = W ] && continue
+      if [ $hidok -eq 0 ]; then case "$c" in .*) IFS=$oi; return 1 ;; esac; fi
+      RANC="$RANC$a/$nl"
+    done
+    IFS=$oi
+    [ "$fo" = W ] && { RB=1; return 0; }
+  fi
+  # No glob decided. A -t type must match (and then reads a hidden file); a -T type must not.
+  if [ ${#tnames[@]} -gt 0 ]; then
+    rt=1
+    [ $t_open -eq 0 ] && ! type_hit "$tg_in" "${f##*/}" in && return 1
+  fi
+  [ -n "$tg_out" ] && type_hit "$tg_out" "${f##*/}" out && return 1
+  if [ $hidok -eq 0 ] && [ $rt -eq 0 ]; then case "${f##*/}" in .*) return 1 ;; esac; fi
+  return 0
+}
 # rg's -t and -T types, from one `rg --type-list` run with the command's own --type-add and --type-clear
-# (in order). tg_in / tg_out: the globs of the -t / -T types, comma-separated. t_open=1 when -t can't
-# narrow: the list failed (no rg) or does not name one of the types.
+# (in order). tg_in / tg_out: one line per -t / -T type, its globs joined by ", " as rg prints them.
+# t_open=1 when -t can't narrow: the list failed (no rg) or does not name one of the types.
 rg_types() {
   local list line t hit oi=$IFS
   tg_in=""; tg_out=""; t_open=0
@@ -218,23 +310,52 @@ rg_types() {
   IFS=$nl
   for t in ${tnames[@]+"${tnames[@]}"}; do
     hit=0
-    for line in $list; do case "$line" in "$t: "*) tg_in="$tg_in,${line#*: }"; hit=1; break ;; esac; done
+    for line in $list; do case "$line" in "$t: "*) tg_in="$tg_in$nl${line#*: }"; hit=1; break ;; esac; done
     [ $hit -eq 1 ] || t_open=1
   done
   for t in ${tnots[@]+"${tnots[@]}"}; do
-    for line in $list; do case "$line" in "$t: "*) tg_out="$tg_out,${line#*: }"; break ;; esac; done
+    for line in $list; do case "$line" in "$t: "*) tg_out="$tg_out$nl${line#*: }"; break ;; esac; done
   done
   IFS=$oi
 }
-type_hit() {  # comma-separated type globs, base name (case-sensitive like rg)
-  local g IFS=,
-  for g in $1; do g=${g# }; [ -n "$g" ] || continue; case "$2" in $g) return 0 ;; esac; done
+type_hit() {  # type lines (globs joined by ", "), base name, in|out; case-sensitive like rg
+  local line g rest oi=$IFS
+  IFS=$nl
+  for line in $1; do
+    rest="$line, "
+    while [ -n "$rest" ]; do
+      g=${rest%%", "*}; rest=${rest#*", "}
+      [ -n "$g" ] && type_glob_hit "$g" "$2" "$3" && { IFS=$oi; return 0; }
+    done
+  done
+  IFS=$oi
   return 1
 }
-# A search root that starts with a command substitution ("$(pwd)", "$(git rev-parse --show-toplevel)/src"):
-# cwd plus the rest of the word; else the git top level plus the rest; else the top level (cwd outside git).
+type_glob_hit() {  # one type glob ({a,b} lists expand), base name, in|out
+  local g=$1 pre rest items post cand
+  case "$g" in
+    *\{*,*\}*)
+      pre=${g%%\{*}; rest=${g#*\{}; items=${rest%%\}*}; post=${rest#*\}}
+      local IFS=,; local cands=($items)
+      for cand in ${cands[@]+"${cands[@]}"}; do type_glob_hit "$pre$cand$post" "$2" "$3" && return 0; done
+      return 1 ;;
+  esac
+  # A class like [Mm] may follow rules of its own: it fails closed (it can match for -t, never for -T).
+  case "$g" in *\[*) [ "$3" = in ]; return ;; esac
+  case "$2" in $g) return 0 ;; esac
+  return 1
+}
+# A search root that starts with a command substitution: "$(git rev-parse --show-toplevel)" (\023) is the
+# git top level plus the rest of the word. Any other ("$(pwd)", \020) is cwd plus the rest of the word;
+# else the git top level plus the rest; else the top level (cwd outside git).
 sub_root() {  # root → rr
-  local sfx=${1#"$sb"} probe top
+  local sfx probe top
+  case "$1" in
+    "$st"*) sfx=${1#"$st"}
+            top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.$sfx; [ -e "$cwd/$rr" ] || rr=.; return 0; }
+            rr=$top$sfx; [ -e "$rr" ] || rr=$top; return 0 ;;
+  esac
+  sfx=${1#"$sb"}
   probe=$sfx
   case "$probe" in *[\*\?\[]*) probe=${probe%%[\*\?\[]*}; probe=${probe%/*} ;; esac
   rr=.$sfx
@@ -243,15 +364,17 @@ sub_root() {  # root → rr
   if [ -e "$top$probe" ]; then rr=$top$sfx; else rr=$top; fi
 }
 # A recursive search reads each dotenv file below its roots unless the includes or excludes leave it out.
-# rg also skips hidden files (unless --hidden, -. or -uu) and ignored ones (unless -u, --unrestricted or --no-ignore*).
+# rg also skips hidden files (unless --hidden, -. or -uu) and ignored ones (unless -u, --unrestricted or
+# --no-ignore*), but a glob or a -t type can still read them (see rg_reads), and a root rg is given is
+# never ignored itself, so a root that git ignores turns ignores off below it.
 # One bounded find: depth 4, node_modules .git vendor .venv pruned below the roots, never a root itself.
 search_dotenv() {  # tool, deref, search paths...
-  local t=$1 deref=$2 p f r b rel x covered oi=$IFS found keep=1 ignoff=1 ign k n fo=-H tg_in tg_out t_open
-  local roots=() cands=() hidp=()
+  local t=$1 deref=$2 p f r b x covered oi=$IFS found keep=1 ignoff=1 ign iroots k n fo=-H tg_in tg_out t_open hidok=1 fr
+  local roots=() cands=() croot=() cforce=() canc=() hidp=() rgx=() rga=() rgd=() rgn=() rgc=() rgwl=0 anc aign
   shift 2
   [ $# -eq 0 ] && set -- .
   for p in "$@"; do
-    case "$p" in "$sb"*) sub_root "$p"; p=$rr ;; esac
+    case "$p" in "$sb"*|"$st"*) sub_root "$p"; p=$rr ;; esac
     case "$p" in
       *[\*\?\[]*)
         while IFS= read -r f; do
@@ -272,7 +395,12 @@ search_dotenv() {  # tool, deref, search paths...
     roots[$k]=$r; k=$((k+1))
   done
   if [ "$t" = rg ]; then
-    [ $hid -eq 1 ] || [ $ucount -ge 2 ] || hidp=(-o -name '.*')
+    { [ $hid -eq 1 ] || [ $ucount -ge 2 ]; } || hidok=0
+    rg_prep
+    if [ $hidok -eq 0 ] && [ $rgwl -eq 0 ]; then   # a whitelisting glob may read hidden files: no prune then
+      if [ ${#tnames[@]} -gt 0 ]; then hidp=(-o \( -type d -name '.*' \))   # a -t type may read a hidden file, not a hidden folder
+      else hidp=(-o -name '.*'); fi
+    fi
     [ $ucount -ge 1 ] || [ $noign -eq 1 ] || ignoff=0
   fi
   # Stop at the first hit only when every dotenv found is read for sure.
@@ -285,35 +413,53 @@ search_dotenv() {  # tool, deref, search paths...
        ! -iname '*.example' ! -iname '*.sample' ! -iname '*.template' ! -iname '*.dist' ! -iname '*.defaults' -print \) 2>/dev/null | head -$keep )
   [ -z "$found" ] && return 0
   shopt -u nocasematch
-  # rg types apply when no include glob is given (a glob that matches a file overrides its type).
-  # Several -t types are a union: a file is left out only when none of them matches it.
+  # rg types apply only to files no glob decides. Several -t types are a union.
   tg_in=""; tg_out=""; t_open=1
-  if [ ${#incl[@]} -eq 0 ] && { [ ${#tnames[@]} -gt 0 ] || [ ${#tnots[@]} -gt 0 ]; }; then rg_types; fi
+  if [ "$t" = rg ] && { [ ${#tnames[@]} -gt 0 ] || [ ${#tnots[@]} -gt 0 ]; }; then rg_types; fi
   IFS=$nl
   for f in $found; do
-    b=${f##*/}; rel=${f#./}; covered=0
-    if [ ${#incl[@]} -gt 0 ]; then
-      covered=1
-      for x in "${incl[@]}"; do glob_cover "$t" "$x" "$b" "$rel" inc && { covered=0; break; }; done
+    b=${f##*/}; covered=0; RB=0; RANC=; fr=
+    if [ "$t" = rg ]; then
+      for r in "${roots[@]}"; do case "$f" in "$r"/*) fr=$r; break ;; esac; done
+      rg_reads "$f" "$fr" || covered=1
     else
-      [ ${#tnames[@]} -gt 0 ] && [ $t_open -eq 0 ] && ! type_hit "$tg_in" "$b" && covered=1
-      [ $covered -eq 0 ] && [ -n "$tg_out" ] && type_hit "$tg_out" "$b" && covered=1
+      if [ ${#incl[@]} -gt 0 ]; then
+        covered=1
+        for x in "${incl[@]}"; do glob_cover "$x" "$b" "${f#./}" inc && { covered=0; break; }; done
+      fi
+      if [ $covered -eq 0 ]; then
+        for x in ${excl[@]+"${excl[@]}"}; do glob_cover "$x" "$b" "${f#./}" exc && { covered=1; break; }; done
+      fi
+      if [ $covered -eq 0 ]; then
+        for x in ${excld[@]+"${excld[@]}"}; do glob_cover "$x" "$b" "${f#./}" dir && { covered=1; break; }; done
+      fi
     fi
-    if [ $covered -eq 0 ]; then
-      for x in ${excl[@]+"${excl[@]}"}; do glob_cover "$t" "$x" "$b" "$rel" exc && { covered=1; break; }; done
-    fi
-    if [ $covered -eq 0 ]; then
-      for x in ${excld[@]+"${excld[@]}"}; do glob_cover "$t" "$x" "$b" "$rel" dir && { covered=1; break; }; done
-    fi
-    [ $covered -eq 0 ] && cands+=("$f")
+    if [ $covered -eq 0 ]; then cands+=("$f"); croot+=("$fr"); cforce+=("$RB"); canc+=("$RANC"); fi
   done
   IFS=$oi
   shopt -s nocasematch
   [ ${#cands[@]} -eq 0 ] && return 0
-  if [ $ignoff -eq 0 ]; then      # one check-ignore call; outside a git repo nothing is ignored
+  if [ $ignoff -eq 0 ]; then      # outside a git repo nothing is ignored
+    iroots=
+    for r in "${roots[@]}"; do
+      [ "$r" = . ] || ! git -C "$cwd" check-ignore -q "$r" 2>/dev/null || iroots="$iroots$nl$r"
+    done
     ign=$(printf '%s\n' "${cands[@]}" | git -C "$cwd" check-ignore --stdin 2>/dev/null)
-    for f in "${cands[@]}"; do
+    anc=; k=0
+    while [ $k -lt ${#cands[@]} ]; do [ "${cforce[$k]}" = 1 ] && anc="$anc${canc[$k]}"; k=$((k+1)); done
+    aign=; [ -n "$anc" ] && aign=$(printf '%s' "$anc" | git -C "$cwd" check-ignore --stdin 2>/dev/null)
+    k=0
+    while [ $k -lt ${#cands[@]} ]; do
+      f=${cands[$k]}
+      [ -n "${croot[$k]}" ] && case "$iroots$nl" in *"$nl${croot[$k]}$nl"*) deny_search "$f" ;; esac
+      if [ "${cforce[$k]}" = 1 ]; then       # read unless a folder above it is ignored
+        x=0; anc=${canc[$k]}
+        IFS=$nl; for r in $anc; do case "$nl$aign$nl" in *"$nl$r$nl"*) x=1 ;; esac; done; IFS=$oi
+        [ $x -eq 0 ] && deny_search "$f"
+        k=$((k+1)); continue
+      fi
       case "$nl$ign$nl" in *"$nl$f$nl"*) ;; *) deny_search "$f" ;; esac
+      k=$((k+1))
     done
     return 0
   fi
@@ -336,7 +482,8 @@ vcheck() {  # option (compared case-sensitively: -T is not -t), value
   esac
   shopt -s nocasematch
   case "$o" in
-    inc) case "$2" in '!'*) excl+=("$m${2#!}") ;; *) grep_glob_hit "$2" && deny_glob "$2"; incl+=("$m$2") ;; esac ;;
+    inc) case "$2" in '!'*) excl+=("$m${2#!}") ;; *) grep_glob_hit "$2" && deny_glob "$2"; incl+=("$m$2") ;; esac
+         rglobs+=("$m$2") ;;   # rg: in order, with the "!" (see rg_xlate)
     exc) excl+=("$2") ;;
     exd) [ "$gf" = grep ] && excld+=("$2") ;;
     dir) [ "$gf" = grep ] && [ "$2" = recurse ] && rec=1 ;;
@@ -484,7 +631,7 @@ grep_is_quiet() {
 # path built by a substitution) counts; /dev/null, <&- and a missing file do not.
 stdin_from() {  # redirect target
   local f=$1
-  case "$f" in "$sb"*) sin=1; return 0 ;; '') return 0 ;; /*) ;; *) f=$cwd/$f ;; esac
+  case "$f" in "$sb"*|"$st"*) sin=1; return 0 ;; '') return 0 ;; /*) ;; *) f=$cwd/$f ;; esac
   [ -f "$f" ] && sin=1
   return 0
 }
@@ -536,7 +683,13 @@ function flush() { if (cur != "") { print (nd_active ? "\017" : "") (pin ? "\021
 function push(c) { sp++; stk[sp] = c; pc[sp] = 0; psub[sp] = 0 }
 # A substitution keeps the outer word: a placeholder stands for it and the outer segment resumes after it.
 function open_sub(t,    saved) { saved = cur "\020"; push(t); psub[sp] = 1; pcur[sp] = saved; ppin[sp] = pin; pin = 0; cur = "" }
-function close_sub() { flush(); if (psub[sp]) { cur = pcur[sp]; pin = ppin[sp] }; psub[sp] = 0; sp-- }
+# $(git rev-parse --show-toplevel) leaves its own placeholder (\023): it stands for the git top level.
+function close_sub(   top) {
+  top = (cur ~ /^[ \t]*git[ \t]+rev-parse[ \t]+--show-toplevel([ \t]+2>[ \t]*\/dev\/null)?[ \t]*$/)
+  flush()
+  if (psub[sp]) { cur = pcur[sp]; pin = ppin[sp]; if (top) cur = substr(cur, 1, length(cur) - 1) "\023" }
+  psub[sp] = 0; sp--
+}
 function cmd_word(seg,    n, w, j, x) {
   gsub("[\"" q "]", "", seg)
   n = split(seg, w, /[ \t]+/)
@@ -807,7 +960,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       quiet=0; [ "$gf" = grep ] && grep_is_quiet
       if [ $quiet -eq 0 ]; then
         pat_given=0; nextis=""; valopt=""; globs=(); excl=(); excld=(); incl=(); pat_arg=""; uncertain=0; rec=0; deref=0; paths=()
-        ucount=0; hid=0; noign=0; rquiet=0; ddash=0; tnames=(); tnots=(); tadd=()
+        ucount=0; hid=0; noign=0; rquiet=0; ddash=0; rglobs=(); tnames=(); tnots=(); tadd=()
         for a in ${args[@]+"${args[@]}"}; do
           case "$nextis" in
             pat) nextis=""; pat_arg=$a; continue ;;
@@ -924,6 +1077,17 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
 done
 
 }
+
+# The Grep tool runs rg. With output_mode "content" it prints the lines it finds, so it gets the same
+# recursive check as rg in Bash: its path, glob and type, with hidden files searched (keel can't see
+# whether the tool passes --hidden). files_with_matches (the default) and count print no contents.
+if [ "$tool" = Grep ]; then
+  gf=rg; hid=1; ucount=0; noign=0; incl=(); excl=(); excld=(); rglobs=(); tnames=(); tnots=(); tadd=()
+  [ -n "$g_glob" ] && vcheck --glob "$g_glob"
+  [ -n "$g_type" ] && tnames+=("$g_type")
+  search_dotenv rg 0 ${g_path:+"$g_path"}
+  exit 0
+fi
 
 ask_env=0; SCAN_DEPTH=0
 scan "$cmd"

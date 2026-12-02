@@ -634,6 +634,177 @@ check "guard: rg --hidden -g '!.ENV*' is case-sensitive" '"deny"' "$(guard_bash 
 check "guard: grep --exclude=.ENV* is case-sensitive" '"deny"' "$(guard_bash "grep -rn --exclude='.ENV*' KEY ." "$gd_hid")"
 
 
+# secrets-guard.sh, final review
+# I3: rg type globs split on ", " and brace-expand; a class glob can match for -t. I4: "**/" spans zero folders.
+check "guard: rg brace type glob [rg --type-add 'cfg:*.{env,ini}' -t cfg KEY]" '"deny"' "$(gcfg "rg --type-add 'cfg:*.{env,ini}' -t cfg KEY")"
+check "guard: rg brace type glob that can't match passes" ''       "$(gcfg "rg --type-add 'web:*.{html,css}' -t web KEY")"
+check "guard: rg class type glob can match for -t"     '"deny"' "$(gcfg "rg --type-add 'cls:*.[e]nv' -t cls KEY")"
+check "guard: rg -g 'cfg/**/*' reads cfg/prod.env"     '"deny"' "$(gcfg "rg -g 'cfg/**/*' KEY")"
+check "guard: rg -g 'cfg/**/*.env' reads cfg/prod.env" '"deny"' "$(gcfg "rg -g 'cfg/**/*.env' KEY")"
+check "guard: rg -g 'src/**/*' leaves cfg/prod.env"    ''       "$(gcfg "rg -g 'src/**/*' KEY")"
+check "guard: rg -g '!cfg/**/*' excludes cfg/prod.env" ''       "$(gcfg "rg -g '!cfg/**/*' KEY")"
+gd_ig2="$tmp/guard-ig2"; mkdir -p "$gd_ig2/src" "$gd_ig2/dist/sub"; git -C "$gd_ig2" init -q; printf '*.local\ndist/\n' > "$gd_ig2/.gitignore"
+for x in src/.env.local dist/prod.env dist/sub/b.env; do printf 'K=1\n' > "$gd_ig2/$x"; done; printf 'x\n' > "$gd_ig2/src/a.ts"
+# I1: a glob that whitelists a hidden or gitignored dotenv reads it; a -t type reads a hidden one
+check "guard: rg -g 'src/**' reads a hidden, gitignored src/.env.local" '"deny"' "$(guard_bash "rg -g 'src/**' KEY" "$gd_ig2")"
+check "guard: rg -g '**/*' reads the gitignored .env"   '"deny"' "$(guard_bash "rg -g '**/*' KEY" "$gd_ig")"
+check "guard: rg -g '*' reads the gitignored .env"      '"deny"' "$(guard_bash "rg -g '*' KEY" "$gd_ig")"
+check "guard: rg -g '*' -g '!.env' leaves it"           ''       "$(guard_bash "rg -g '*' -g '!.env' KEY" "$gd_ig")"
+check "guard: rg -g '!.env' -g '*': the last glob wins" '"deny"' "$(guard_bash "rg -g '!.env' -g '*' KEY" "$gd_ig")"
+check "guard: rg -t sh reads a hidden .env"             '"deny"' "$(guard_bash 'rg -t sh KEY' "$gd_hid")"
+check "guard: rg -t sh skips a gitignored .env"         ''       "$(guard_bash 'rg -t sh KEY' "$gd_ig")"
+check "guard: rg -t ts skips a hidden .env"             ''       "$(guard_bash 'rg -t ts KEY' "$gd_hid")"
+# I2: rg never applies an ignore rule to a root it is given
+check "guard: rg KEY on a gitignored root"              '"deny"' "$(guard_bash 'rg KEY dist' "$gd_ig2")"
+check "guard: rg KEY on a folder inside a gitignored root" '"deny"' "$(guard_bash 'rg KEY dist/sub' "$gd_ig2")"
+check "guard: rg KEY on a root that isn't ignored"      ''       "$(guard_bash 'rg KEY src' "$gd_ig2")"
+check "guard: rg KEY from the top skips the gitignored dist" ''  "$(guard_bash 'rg KEY' "$gd_ig2")"
+# I5: "$(git rev-parse --show-toplevel)" is the git top level, also from a subdirectory
+for c in 'grep -rn KEY "$(git rev-parse --show-toplevel)"' 'grep -rn KEY "$(git rev-parse --show-toplevel 2>/dev/null)"' \
+         'grep -rn KEY "`git rev-parse --show-toplevel`"' 'grep -rn KEY $(git rev-parse --show-toplevel)'; do
+  check "guard: top level from a subdirectory [$c]" '"deny"' "$(guard_bash "$c" "$gd_m1/sub")"
+done
+check "guard: top level from a subdirectory names the root .env" 'guard-m1/\.env, which holds' "$(guard_bash 'grep -rn KEY "$(git rev-parse --show-toplevel)"' "$gd_m1/sub")"
+check "guard: rg on the top level from a clean subdirectory" '"deny"' "$(guard_bash 'rg KEY "$(git rev-parse --show-toplevel)"' "$gd_cfg/src")"
+check "guard: \$(pwd) from a clean subdirectory still passes" '' "$(guard_bash 'grep -rn KEY "$(pwd)"' "$gd_m1/sub")"
+# I6: the Grep tool's content output gets rg's recursive check (hidden files count as searched)
+guard_grepm() { # path, glob, output_mode, type, cwd
+  jq -cn --arg p "$1" --arg g "$2" --arg m "$3" --arg t "$4" --arg d "$(wpath "${5:-$gd_off}")" '{tool_name:"Grep",tool_input:({pattern:"KEY"}
+    + (if $p == "" then {} else {path:$p} end) + (if $g == "" then {} else {glob:$g} end)
+    + (if $m == "" then {} else {output_mode:$m} end) + (if $t == "" then {} else {type:$t} end)),cwd:$d}' | guard; }
+check "guard: Grep content reads cfg/prod.env"          '"deny"' "$(guard_grepm '' '' content '' "$gd_cfg")"
+check "guard: Grep content reason names the file"       'cfg/prod.env' "$(guard_grepm '' '' content '' "$gd_cfg")"
+check "guard: Grep default output mode passes"          ''       "$(guard_grepm '' '' '' '' "$gd_cfg")"
+check "guard: Grep files_with_matches passes"           ''       "$(guard_grepm '' '' files_with_matches '' "$gd_cfg")"
+check "guard: Grep count passes"                        ''       "$(guard_grepm '' '**/*' count '' "$gd_cfg")"
+check "guard: Grep content in src passes"               ''       "$(guard_grepm src '' content '' "$gd_cfg")"
+check "guard: Grep content with glob *.ts passes"       ''       "$(guard_grepm '' '*.ts' content '' "$gd_cfg")"
+check "guard: Grep content with type ts passes"         ''       "$(guard_grepm '' '' content ts "$gd_cfg")"
+check "guard: Grep content with type sh reads the .env" '"deny"' "$(guard_grepm '' '' content sh "$gd_hid")"
+check "guard: Grep content with an absolute path"       '"deny"' "$(guard_grepm "$(wpath "$gd_cfg/cfg")" '' content '' "$gd_cfg")"
+check "guard: Grep content reads a hidden .env"         '"deny"' "$(guard_grepm '' '' content '' "$gd_hid")"
+check "guard: Grep content skips a gitignored .env"     ''       "$(guard_grepm '' '' content '' "$gd_ig")"
+check "guard: Grep content, glob src/**, gitignored src/.env.local" '"deny"' "$(guard_grepm '' 'src/**' content '' "$gd_ig2")"
+check "guard: Grep content, glob **/* reads the gitignored .env" '"deny"' "$(guard_grepm '' '**/*' content '' "$gd_ig")"
+
+# Differential check: one fixture, many everyday rg commands and Grep tool inputs. Each one is judged by
+# whether ripgrep would print a dotenv line, and the guard must deny exactly then (a deny where rg reads
+# no dotenv is a false block). The judge is the real rg when the tests use one; otherwise (CI, Windows,
+# no rg) the answers recorded from ripgrep 16.0.0 on this fixture stand in for it. With a real ripgrep
+# 16 the recorded answers are checked against it too.
+dx="$tmp/guard-dx"; mkdir -p "$dx/src" "$dx/lib" "$dx/cfg" "$dx/tools" "$dx/.cfg" "$dx/dist" "$dx/sub"
+git -C "$dx" init -q
+printf '/.env\n.env.local\n*.local\ndist/\n/cfg/\n' > "$dx/.gitignore"
+for x in .env:root .env.local:rootlocal src/.env.local:srclocal cfg/app.env:cfgapp tools/.env:tools .cfg/x.env:dotcfg dist/prod.env:dist; do
+  printf 'API_KEY=DOTENV_%s\n' "${x#*:}" > "$dx/${x%%:*}"
+done
+for x in src/a.ts lib/b.ts sub/c.ts; do printf 'API_KEY=plain\n' > "$dx/$x"; done
+rg16=0; [ "$fake_rg" = 0 ] && case "$(rg --version 2>/dev/null)" in "ripgrep 16."*) rg16=1 ;; esac
+if [ "$fake_rg" = 0 ] && [ "$rg16" = 0 ]; then
+  skip_begin "the recorded answers are from ripgrep 16; this rg is another version"
+  check "guard vs rg: recorded answers match this rg" '' ''; skip_end
+fi
+dx_judge() { # recorded answer, rg command → R when rg prints a dotenv line, else N
+  local o
+  if [ "$fake_rg" = 1 ]; then printf '%s' "$1"; return; fi
+  o=$(cd "$dx" && bash -c "$2" </dev/null 2>/dev/null | grep -c DOTENV_)
+  if [ "${o:-0}" -gt 0 ]; then printf R; else printf N; fi
+}
+dx_run() { # recorded answer, label, rg command, guard output
+  local j g r
+  j=$(dx_judge "$1" "$3")
+  case "$4" in *'"deny"'*) g=R ;; *) g=N ;; esac
+  r=same; [ "$j" = "$g" ] || r="rg $j, guard $g$([ "$j" = R ] && echo ' (a leak)' || echo ' (a false block)')"
+  check "guard vs rg [$2]" "^same$" "$r"
+  [ "$rg16" = 1 ] && check "guard vs rg: recorded answer [$2]" "^$1$" "$j"
+  return 0
+}
+while IFS='|' read -r exp c; do
+  [ -n "$c" ] || continue
+  dx_run "$exp" "$c" "$c" "$(guard_bash "$c" "$dx")"
+done <<'CORPUS'
+N|rg API_KEY
+R|rg --hidden API_KEY
+R|rg -u API_KEY
+R|rg -uu API_KEY
+N|rg -t ts API_KEY
+R|rg -t sh API_KEY
+N|rg -T sh API_KEY
+R|rg --type-add 'cfg:*.{env,ini}' -t cfg API_KEY
+N|rg -g '*.ts' API_KEY
+R|rg -g 'src/**' API_KEY
+R|rg -g 'src/**/*' API_KEY
+N|rg -g 'lib/**' API_KEY
+R|rg -g '**/*' API_KEY
+R|rg -g '*' API_KEY
+R|rg -g '**' API_KEY
+N|rg -g 'cfg/**/*' API_KEY
+N|rg -g 'cfg/*' API_KEY
+N|rg -g '*.ts' -g '!.env*' API_KEY
+R|rg -g '!.env*' -g '*' API_KEY
+N|rg -g '*' -g '!.env*' -g '!*.env' -g '!*.local' API_KEY
+N|rg API_KEY src
+R|rg API_KEY dist
+N|rg --hidden API_KEY src
+N|rg -l --hidden API_KEY
+N|rg -c -g '*' API_KEY
+N|rg --files --hidden
+R|rg --no-ignore API_KEY
+R|rg -g 'tools/**' API_KEY
+R|rg --iglob 'SRC/**' API_KEY
+N|rg -g 'SRC/**' API_KEY
+N|rg -t sh -g '*.ts' API_KEY
+N|rg --hidden -g '!.env*' -g '!*.env' API_KEY
+N|rg -g '.cfg/**' API_KEY
+R|rg -g '**/.env*' API_KEY
+R|rg -g '*.env' API_KEY
+N|rg API_KEY lib src
+N|rg -n API_KEY tools
+N|rg API_KEY "$(git rev-parse --show-toplevel)"
+R|rg -u -t sh API_KEY
+R|rg -tsh -tts API_KEY
+R|rg -g 'src/*' API_KEY
+R|rg -g '!src/*' -g '*' API_KEY
+N|rg -g 'cfg/' API_KEY
+R|rg -g '!cfg' --no-ignore API_KEY
+R|rg -g '{src,lib}/**' API_KEY
+R|rg -g 'tools/.env' API_KEY
+N|rg -T sh --hidden API_KEY
+N|rg --hidden -t ts API_KEY
+N|git ls-files | rg API_KEY
+N|rg API_KEY < src/a.ts
+CORPUS
+# The Grep tool runs rg; the judge runs rg --hidden with the tool's glob, type and path, and -l or -c
+# for the output modes that print no contents.
+while IFS='|' read -r exp m p t g; do
+  [ -n "$exp" ] || continue
+  case "$p" in @dx@*) p="$(wpath "$dx")${p#@dx@}" ;; esac
+  a="rg --hidden"; [ -n "$g" ] && a="$a --glob '$g'"; [ -n "$t" ] && a="$a --type $t"
+  case "$m" in files_with_matches|'') a="$a -l" ;; count) a="$a -c" ;; esac
+  a="$a API_KEY"; [ -n "$p" ] && a="$a '$p'"
+  dx_run "$exp" "Grep tool mode=${m:-default} path=$p type=$t glob=$g" "$a" "$(guard_grepm "$p" "$g" "$m" "$t" "$dx")"
+done <<'GREP'
+R|content|||
+N|content|src||
+N|content|||*.ts
+R|content|||**/*
+R|content|||src/**
+N|files_with_matches|||
+N|count|||**/*
+R|content|dist||
+N|content||ts|
+R|content||sh|
+R|content|tools||
+N||||
+N|content|lib||
+R|content|@dx@/dist||
+N|content|||cfg/**/*
+R|content|@dx@||
+N|content|@dx@/src||
+R|content|||*
+R|content|.cfg||
+GREP
+
 # secrets-paste.sh: a key-shaped paste is blocked before it reaches the model. Keys are built at runtime, never committed whole.
 paste_hook() { jq -cn --arg p "$1" '{hook_event_name:"UserPromptSubmit",prompt:$p}' | "$HOOKS/secrets-paste.sh"; }
 rep() { printf "%$2s" '' | tr ' ' "$1"; }

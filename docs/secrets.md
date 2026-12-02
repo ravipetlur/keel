@@ -203,7 +203,11 @@ The guard and the paste hook are string matching, like [`careful`](hooks.md#care
 | Not caught: a search deeper than 4 levels | `grep -r` of a tree with a dotenv five folders down |
 | Blocked more than needed (the safe direction) | `rg TODO $(git diff --name-only)` in a repo with a non-hidden `.env`-style file that isn't gitignored |
 
-A recursive search (`grep -r`, `rg --hidden`, `rg -uu`) is denied unless an exclude covers dotenv files. The deny message shows how: `--exclude='.env*' --exclude='*.env'`, or for rg `-g '!.env*' -g '!*.env'`. The Grep tool relies on its own skipping of hidden and ignored files when it is given a directory.
+A recursive search that would read a dotenv file is denied unless an exclude covers it. The deny message shows how: `--exclude='.env*' --exclude='*.env'`, or for rg `-g '!.env*' -g '!*.env'`.
+
+- `grep -r` reads every file below the folders it is given.
+- `rg` skips hidden files (unless `--hidden` or `-uu`) and gitignored ones (unless `-u` or `--no-ignore`). It still reads a file that one of its `-g` globs matches, or that a `-t` type names (`rg -t sh` reads a hidden `.env`), and it applies no ignore rule to a folder you name (`rg KEY dist` reads a gitignored `dist/`). The guard follows the same rules, so `rg KEY` in a repo whose `.env` is gitignored passes.
+- The Grep tool gets the same check as `rg` when its output mode is `content`, with hidden files counted as searched, since keel can't see whether the tool searches them. `files_with_matches` (the default) and `count` print no file contents, so they aren't checked.
 
 ### The paste hook
 
