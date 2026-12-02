@@ -188,9 +188,11 @@ public static class KeelDialog {
         form.MaximizeBox = false;
         form.ShowInTaskbar = true;
         form.TopMost = true;
+        form.SuspendLayout();
         form.AutoScaleMode = AutoScaleMode.Dpi;
         form.AutoScaleDimensions = new SizeF(96F, 96F);
         label.Text = prompt.Replace("\r\n", "\n").Replace("\n", "\r\n");
+        label.UseMnemonic = false;
         label.AutoSize = true;
         label.MaximumSize = new Size(396, 0);
         label.Location = new Point(12, 12);
@@ -209,6 +211,7 @@ public static class KeelDialog {
         form.Controls.Add(box);
         form.Controls.Add(ok);
         form.Controls.Add(cancel);
+        form.ResumeLayout(false);
         form.AcceptButton = ok;
         form.CancelButton = cancel;
         timer.Interval = 300000;

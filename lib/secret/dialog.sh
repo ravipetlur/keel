@@ -38,11 +38,16 @@ APPLESCRIPT
 }
 
 _d_linux() { # text
-  local out rc errf
+  local out rc errf t
   [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || return 11
+  # zenity may read Pango markup and kdialog may detect Qt rich text; swap the markup characters so
+  # the text shows the same either way and can't restyle or hide part of the prompt.
+  t="$(printf '%s' "$1" | tr '<>&' '()+'; printf x)"; t="${t%x}"
   if command -v zenity >/dev/null 2>&1; then
+    # zenity feeds the text to a mnemonic label after unescaping it: double "\" and "_" to show them.
+    t="$(printf '%sx' "$t" | sed 's/\\/\\\\/g; s/_/__/g')"; t="${t%$'\n'}"; t="${t%x}"
     errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX" 2>/dev/null)" || return 11
-    out="$(zenity --entry --hide-text --title=keel --text="$1" --timeout=300 2>"$errf")"; rc=$?
+    out="$(zenity --entry --hide-text --title=keel --text="$t" --timeout=300 2>"$errf")"; rc=$?
     # zenity exits 1 for Cancel and also when GTK can't open the display; only its stderr tells.
     if [ "$rc" -eq 1 ] && grep -q 'cannot open display\|Gtk-WARNING\|Gtk-CRITICAL' "$errf"; then rc=255; fi
     rm -f "$errf"
@@ -54,9 +59,12 @@ _d_linux() { # text
     esac
   fi
   if command -v kdialog >/dev/null 2>&1; then
-    local t=
-    command -v timeout >/dev/null 2>&1 && t="timeout 300"
-    out="$($t kdialog --password "$1" --title keel 2>/dev/null)"; rc=$?
+    local to=
+    command -v timeout >/dev/null 2>&1 && to="timeout 300"
+    errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX" 2>/dev/null)" || return 11
+    out="$($to kdialog --password "$t" --title keel 2>"$errf")"; rc=$?
+    if [ "$rc" -eq 1 ] && grep -q 'cannot connect to X server\|could not connect to display\|qt.qpa.xcb: could not connect' "$errf"; then rc=255; fi
+    rm -f "$errf"
     case "$rc" in
       0) printf '%s' "$out"; out=; return 0 ;;
       1) return 12 ;;

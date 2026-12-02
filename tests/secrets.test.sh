@@ -433,7 +433,8 @@ for os in macos linux windows; do
   check "dialog $os: round trip exact" "same" "$(rt "$p" API_KEY "$V1")"
   check "dialog $os: manifest gets name" "^API_KEY$" "$(cat "$p/.keel/secrets")"
   dt="$(cat "$KEEL_FAKE_STORE/dialog-text")"
-  check "dialog $os: text names the secret" "keel needs API_KEY for d-$os\\." "$dt"
+  want_name=API_KEY; [ "$os" = linux ] && want_name=API__KEY   # zenity mnemonic escaping
+  check "dialog $os: text names the secret" "keel needs $want_name for d-$os\\." "$dt"
   check "dialog $os: text has why" "Why: Stripe checkout" "$dt"
   check "dialog $os: text promises privacy" "never shown to the AI" "$dt"
   out="$(cd "$p" && dks KEEL_FAKE_DIALOG="value:abc" "$ROOT/bin/keel-secret" set SHORT </dev/null 2>&1)"; rc=$?; seen="$seen$out"
@@ -476,21 +477,36 @@ out="$(cd "$tmp/d-linux" && env -u SSH_CONNECTION DISPLAY=:99 KEEL_FAKE_DIALOG="
 check "dialog linux: zenity hides the text" "hide=1" "$(cat "$KEEL_FAKE_STORE/dialog-calls")"
 check "dialog linux: zenity full prompt has why and privacy line" "Why: Stripe checkout" "$(cat "$KEEL_FAKE_STORE/dialog-text")"
 check "dialog linux: zenity full prompt last line" "never shown to the AI" "$(cat "$KEEL_FAKE_STORE/dialog-text")"
-mkdir -p "$tmp/kdbin"
-ln -sf "$ROOT/tests/fakes/kdialog" "$tmp/kdbin/kdialog"; ln -sf "$ROOT/tests/fakes/secret-tool" "$tmp/kdbin/secret-tool"
-printf '#!/bin/sh\nif [ "${KEEL_FAKE_TIMEOUT:-}" = 1 ]; then exit 124; fi\nshift\nexec "$@"\n' > "$tmp/kdbin/timeout"; chmod 755 "$tmp/kdbin/timeout"
-ksk() { (cd "$tmp/d-linux" && env -u SSH_CONNECTION PATH="$tmp/kdbin:/usr/bin:/bin" DISPLAY=:99 "$@" "$ROOT/bin/keel-secret" set KDE --why "Stripe checkout" </dev/null 2>&1); }
+# zenity text: "_" and backslash are escaped, markup characters are replaced
 rm -f "$KEEL_FAKE_STORE/dialog-calls"
-out="$(ksk KEEL_FAKE_DIALOG="value:$V1")"; rc=$?; seen="$seen$out"
-check_rc "dialog linux: kdialog stores" "0" "$rc"
-check "dialog linux: kdialog was the one asked" "call kdialog" "$(cat "$KEEL_FAKE_STORE/dialog-calls")"
-check "dialog linux: kdialog full prompt" "Why: Stripe checkout" "$(cat "$KEEL_FAKE_STORE/dialog-text")"
-out="$(ksk KEEL_FAKE_DIALOG=cancel)"; rc=$?
-check "dialog linux: kdialog cancel" "^keel-secret: needs-developer: cancelled$" "$(printf '%s\n' "$out" | sed -n 1p)"
-out="$(ksk KEEL_FAKE_DIALOG=headless)"; rc=$?
-check "dialog linux: kdialog failure is headless" "^keel-secret: needs-developer: headless$" "$(printf '%s\n' "$out" | sed -n 1p)"
-out="$(ksk KEEL_FAKE_DIALOG="value:$V1" KEEL_FAKE_TIMEOUT=1)"; rc=$?
-check "dialog linux: kdialog timeout (124) is timeout" "^keel-secret: needs-developer: timeout$" "$(printf '%s\n' "$out" | sed -n 1p)"
+out="$(cd "$tmp/d-linux" && env -u SSH_CONNECTION DISPLAY=:99 KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set API_KEY --why 'a\b <b>x</b> & y' </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+zt="$(cat "$KEEL_FAKE_STORE/dialog-text" | tr '\n' ' ')"
+check "dialog linux: zenity escapes underscore in the name" "keel needs API__KEY for d-linux" "$zt"
+check "dialog linux: zenity doubles backslash" 'a\\\\b' "$zt"
+check "dialog linux: zenity markup replaced" "(b)x(/b) + y" "$zt"
+if PATH=/usr/bin:/bin command -v zenity >/dev/null 2>&1; then
+  echo "SKIP kdialog tests: real zenity found in /usr/bin:/bin"
+else
+  mkdir -p "$tmp/kdbin"
+  ln -sf "$ROOT/tests/fakes/kdialog" "$tmp/kdbin/kdialog"; ln -sf "$ROOT/tests/fakes/secret-tool" "$tmp/kdbin/secret-tool"
+  printf '#!/bin/sh\nif [ "${KEEL_FAKE_TIMEOUT:-}" = 1 ]; then exit 124; fi\nshift\nexec "$@"\n' > "$tmp/kdbin/timeout"; chmod 755 "$tmp/kdbin/timeout"
+  ksk() { (cd "$tmp/d-linux" && env -u SSH_CONNECTION PATH="$tmp/kdbin:/usr/bin:/bin" DISPLAY=:99 "$@" "$ROOT/bin/keel-secret" set KDE --why "Stripe checkout" </dev/null 2>&1); }
+  rm -f "$KEEL_FAKE_STORE/dialog-calls"
+  out="$(ksk KEEL_FAKE_DIALOG="value:$V1")"; rc=$?; seen="$seen$out"
+  check_rc "dialog linux: kdialog stores" "0" "$rc"
+  check "dialog linux: kdialog was the one asked" "call kdialog" "$(cat "$KEEL_FAKE_STORE/dialog-calls")"
+  check "dialog linux: kdialog full prompt" "Why: Stripe checkout" "$(cat "$KEEL_FAKE_STORE/dialog-text")"
+  out="$(ksk KEEL_FAKE_DIALOG=cancel)"; rc=$?; seen="$seen$out"
+  check "dialog linux: kdialog cancel" "^keel-secret: needs-developer: cancelled$" "$(printf '%s\n' "$out" | sed -n 1p)"
+  out="$(ksk KEEL_FAKE_DIALOG=headless)"; rc=$?; seen="$seen$out"
+  check "dialog linux: kdialog X failure (rc 1) is headless" "^keel-secret: needs-developer: headless$" "$(printf '%s\n' "$out" | sed -n 1p)"
+  out="$(ksk KEEL_FAKE_DIALOG="value:$V1" KEEL_FAKE_TIMEOUT=1)"; rc=$?; seen="$seen$out"
+  check "dialog linux: kdialog timeout (124) is timeout" "^keel-secret: needs-developer: timeout$" "$(printf '%s\n' "$out" | sed -n 1p)"
+  rm -f "$KEEL_FAKE_STORE/dialog-calls"
+  out="$(cd "$tmp/d-linux" && env -u SSH_CONNECTION PATH="$tmp/kdbin:/usr/bin:/bin" DISPLAY=:99 KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set KDM --why 'a_b <b>x</b> & y' </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+  check "dialog linux: kdialog markup replaced, underscore untouched" "keel needs KDM for d-linux\\..*a_b (b)x(/b) + y" "$(cat "$KEEL_FAKE_STORE/dialog-text" | tr '\n' ' ')"
+
+fi
 
 # windows: the dialog code failing to load is headless plus one fixed hint line
 export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/dstore-windows" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"

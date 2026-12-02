@@ -9,5 +9,5 @@ m="${KEEL_FAKE_DIALOG:-cancel}"
 case "$m" in
   value:*) printf '%s\n' "${m#value:}" ;;
   cancel) exit 1 ;;
-  *) echo "kdialog: cannot connect to X server" >&2; exit 255 ;;
+  *) echo "kdialog: cannot connect to X server" >&2; exit 1 ;;
 esac
