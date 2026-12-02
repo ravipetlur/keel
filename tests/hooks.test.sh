@@ -397,5 +397,86 @@ nojq=$(printf '{}' | env PATH=/nonexistent /bin/bash "$HOOKS/secrets-guard.sh"; 
 check "guard: no jq fails open"           'rc=0'   "$nojq"
 check "guard: no jq prints nothing"       'rc=0'   "$(printf '%s' "$nojq" | head -1)"
 
+# secrets-guard.sh, review round 2
+# N1: linear time for long commands without a heredoc
+lines=$(i=0; while [ $i -lt 1000 ]; do printf 'echo "line %d with some text to make the line longer than usual"\n' $i; i=$((i+1)); done)
+TIMEFORMAT=%R; t=$( { time guard_bash "$lines" "$gd_on" >"$tmp/big2.out"; } 2>&1 )
+check "guard: 1000-line inline command is fast" 'fast' "$(awk -v t="$t" 'BEGIN{print (t<1) ? "fast" : "slow " t}')"
+check "guard: 1000-line command, no output"     ''     "$(cat "$tmp/big2.out")"
+# S13/N4: heredocs given to a shell or interpreter run; unquoted ones expand
+check "guard: bash <<EOF runs its body"   '"deny"' "$(guard_bash $'bash <<\'EOF\'\ncat .env\nEOF')"
+check "guard: python3 - <<EOF"            '"deny"' "$(guard_bash $'python3 - <<\'EOF\'\ncat .env\nEOF')"
+check "guard: sudo bash <<EOF"            '"deny"' "$(guard_bash $'sudo bash <<EOF\ncat .env\nEOF')"
+check "guard: ssh host <<EOF"             '"deny"' "$(guard_bash $'ssh host <<EOF\ncat .env\nEOF')"
+check "guard: cat <<EOF | sh"             '"deny"' "$(guard_bash $'cat <<EOF | sh\ncat .env\nEOF')"
+check "guard: unquoted heredoc \$( )"     '"deny"' "$(guard_bash $'cat <<EOF\nvalue: $(cat .env)\nEOF')"
+check "guard: unquoted heredoc backtick"  '"deny"' "$(guard_bash $'cat <<EOF\nvalue: `cat .env`\nEOF')"
+check "guard: quoted heredoc \$( ) is data" ''     "$(guard_bash $'cat <<\'EOF\'\nvalue: $(cat .env)\nEOF')"
+check "guard: << inside double quotes"    '"deny"' "$(guard_bash $'echo "a<<b"\ncat .env')"
+check "guard: << inside single quotes"    '"deny"' "$(guard_bash $'echo \'a<<b\'\ncat .env')"
+check "guard: \$((1<<x))"                 '"deny"' "$(guard_bash $'echo $((1<<x))\ncat .env')"
+check "guard: unterminated heredoc"       '"deny"' "$(guard_bash $'cat <<E"OF"\ncat .env')"
+check "guard: <<\\EOF is quoted"          ''       "$(guard_bash $'cat <<\\EOF\ncat .env\nEOF')"
+check "guard: <<E\"OF\" terminated"       ''       "$(guard_bash $'cat <<E"OF"\ncat .env\nEOF')"
+# S14/N5: option arity per tool, and any argument naming an existing dotenv file
+check "guard: grep -T KEY .env"           '"deny"' "$(genv 'grep -T KEY .env')"
+check "guard: ag -t KEY .env"             '"deny"' "$(genv 'ag -t KEY .env')"
+check "guard: unknown flag swallows"      '"deny"' "$(genv 'rg --frobnicate .env KEY')"
+check "guard: pattern names an existing .env" '"deny"' "$(genv 'rg .env src')"
+for c in 'rg --iglob "*.ts" process.env' 'rg -M 150 process.env src' 'rg -j 4 process.env src' 'ag -G ts process.env' \
+         'rg -t ts process.env src' 'rg -g "*.ts" process.env' 'ack -A 2 process.env src' 'grep -m 5 process.env src'; do
+  check "guard: option value not a path [$c]" '' "$(genv "$c")"
+done
+# S15: -f/--file values are paths
+check "guard: grep -f .env"               '"deny"' "$(guard_bash 'grep -f .env src')"
+check "guard: grep --file=.env"           '"deny"' "$(guard_bash 'grep --file=.env src')"
+check "guard: rg -f .env"                 '"deny"' "$(guard_bash 'rg -f .env KEY')"
+check "guard: grep -f patterns.txt"       ''       "$(guard_bash 'grep -f patterns.txt src')"
+# N2: narrow Grep-tool glob rule
+for g in '.env*' '.[e]nv' '{.env,x}' '**/*ENV*' '*.env' '.e*' '.*' '*.{env,json}' '{.,}{env,x}'; do
+  check "guard: Grep glob denied [$g]" '"deny"' "$(guard_grep '' "$g")"
+done
+for g in '.env*.example' '*.{ts,tsx}' '*' '**/*' '*.*' 'env*.ts' '**/environment*.ts' 'environment*.ts' '*Env*.tsx' 'envoy*.yaml' 'venv*' '*venv*' '*env.d.ts'; do
+  check "guard: Grep glob passes [$g]" '' "$(guard_grep '' "$g")"
+done
+# N3: git
+check "guard: git log .env (audit)"       ''       "$(guard_bash 'git log .env')"
+check "guard: git log -- .env"            ''       "$(guard_bash 'git log -- .env')"
+check "guard: git log --all --full-history -- .env" '' "$(guard_bash 'git log --all --full-history -- .env')"
+check "guard: git log -p -- .env"         '"deny"' "$(guard_bash 'git log -p -- .env')"
+check "guard: git log -L"                 '"deny"' "$(guard_bash 'git log -L1,5:.env')"
+check "guard: git cat-file"               '"deny"' "$(guard_bash 'git cat-file -p HEAD:.env')"
+check "guard: git grep -- .env"           '"deny"' "$(guard_bash 'git grep KEY -- .env')"
+check "guard: git -C . show"              '"deny"' "$(guard_bash 'git -C . show HEAD:.env')"
+check "guard: git -c k=v show"            '"deny"' "$(guard_bash 'git -c k=v show HEAD:.env')"
+check "guard: git status passes"          ''       "$(guard_bash 'git -C . status')"
+# N6, N7
+check "guard: {.,}{env,x}"                '"deny"' "$(genv 'cat {.,}{env,x}')"
+check "guard: if cat .env"                '"deny"' "$(guard_bash 'if cat .env; then echo y; fi')"
+check "guard: while read < .env"          '"deny"' "$(guard_bash 'while read l; do echo $l; done < .env')"
+check "guard: any cmd < .env"             '"deny"' "$(guard_bash './run.sh < .env')"
+# N8: a literal dotenv argument is found without expanding a huge glob first
+check "guard: literal after glob"         '"deny"' "$(genv 'cat * .env')"
+check "guard: glob in a parent dir is not expanded" '' "$(genv 'cat */x')"
+# N9: empty cwd and command
+check "guard: empty cwd and command"      ''       "$(printf '{"tool_name":"Grep","tool_input":{"path":"src"}}' | guard)"
+check "guard: Grep path with no cwd"      '"deny"' "$(printf '{"tool_name":"Grep","tool_input":{"path":".env"}}' | guard)"
+# N10
+check "guard: declare -f"                 ''       "$(guard_bash 'declare -f' "$gd_on")"
+check "guard: declare -F"                 ''       "$(guard_bash 'declare -F' "$gd_on")"
+check "guard: ps -axE"                    '"ask"'  "$(guard_bash 'ps -axE' "$gd_on")"
+check "guard: ps -Eww"                    '"ask"'  "$(guard_bash 'ps -Eww' "$gd_on")"
+# writes are not reads
+check "guard: cat .env.example > .env"    ''       "$(genv 'cat .env.example > .env')"
+check "guard: cp-style >> .env"           ''       "$(genv 'cat .env.example >> .env')"
+check "guard: cat > .env <<EOF"           ''       "$(genv $'cat > .env <<EOF\nKEY=1\nEOF')"
+check "guard: grep > out.env"             ''       "$(genv 'grep KEY src > out.env')"
+check "guard: 2> and 2>&1 still work"     ''       "$(genv 'grep KEY src 2>/dev/null; ls 2>&1')"
+check "guard: reading then writing"       '"deny"' "$(genv 'cat .env > copy.txt')"
+# keychain account without -s keel
+check "guard: account hex/NAME -w"        '"deny"' "$(guard_bash 'security find-generic-password -a 0123456789abcdef/API_KEY -w')"
+check "guard: keel-project-id mention"    '"deny"' "$(guard_bash 'security find-generic-password -a "$(cat .git/keel-project-id)/X" -w')"
+check "guard: other account passes"       ''       "$(guard_bash 'security find-generic-password -a me -w')"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
