@@ -249,7 +249,8 @@ ks_get_all() {
   if declare -F be_get_all >/dev/null 2>&1; then be_get_all "$@"; return; fi
   local a i=0 v
   for a in "$@"; do
-    if v="$(be_get "$a")"; then KS_HAS[$i]=1; KS_VAL[$i]="$v"
+    # The x keeps the end of the value exactly (Git Bash's command substitution drops a trailing CR).
+    if v="$(be_get "$a" && printf x)"; then KS_HAS[$i]=1; KS_VAL[$i]="${v%x}"
     else KS_HAS[$i]=0; KS_VAL[$i]=; fi
     i=$((i+1))
   done

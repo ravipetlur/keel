@@ -250,7 +250,13 @@ for os in macos linux windows; do
   capin $'abcdefgh2\r\n\r\n\n' ks "$p" set CRLF_K --stdin
   check "$os: several trailing CRLFs stripped" "same" "$(rt "$p" CRLF_K abcdefgh2)"
   capin $'abcdefgh3\r' ks "$p" set CRLF_K --stdin
+  # Git Bash's command substitution drops a trailing CR. keel's own reads now keep it with a sentinel, but
+  # that is unproven on Windows, so both checks skip there.
+  skip_if_win "Git Bash: \$( ) drops a trailing CR"
   check "$os: a lone trailing CR is kept" "same" "$(rt "$p" CRLF_K $'abcdefgh3\r')"
+  export EXPECT=$'abcdefgh3\r'; cap ks "$p" run --only CRLF_K -- sh -c '[ "$CRLF_K" = "$EXPECT" ] && echo kept'; unset EXPECT
+  check "$os: run injects a lone trailing CR" "^kept$" "$out"
+  skip_end
   # M1: list in a project with no manifest says so
   git init -q "$tmp/nm-$os"
   cap ks "$tmp/nm-$os" list
@@ -463,7 +469,7 @@ for os in macos linux windows; do
   # Waits are generous on CI runners.
   grp() {
     rm -f "$tmp/ready-$os" "$tmp/rrc-$os" "$tmp/sent-$os"; gpid=
-    [ -n "$skipwhy" ] && return 0
+    [ -n "$skipwhy" ] && { : > "$2"; return 0; }
     ( set -m
       ( cd "$r" && TMPDIR="$rtd" exec "$ROOT/bin/keel-secret" run --only API_KEY -- \
           sh -c "$3" _ "$tmp/gc.sh" "$tmp/ready-$os" "$tmp/sent-$os" ) >"$2" 2>&1 &

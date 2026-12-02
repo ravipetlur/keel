@@ -119,7 +119,8 @@ be_get_all() {
   i=0
   for a in "$@"; do
     case "${_W_R[$i]}" in
-      "val "*) KS_HAS[$i]=1; KS_VAL[$i]="$(printf '%s' "${_W_R[$i]#val }" | _w_dec)" ;;
+      "val "*) KS_HAS[$i]=1; KS_VAL[$i]="$(printf '%s' "${_W_R[$i]#val }" | _w_dec && printf x)"   # x: keep a trailing CR
+               KS_VAL[$i]="${KS_VAL[$i]%x}" ;;
     esac
     i=$((i+1))
   done
