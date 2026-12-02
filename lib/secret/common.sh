@@ -75,16 +75,27 @@ ks_account() { # name
 
 ks_manifest_path() { printf '%s/.keel/secrets\n' "$(ks_root)"; }
 
+# Refuse a .keel dir or manifest that is a symlink (a cloned repo can plant one).
+ks_manifest_guard() {
+  local root; root="$(ks_root)"
+  if [ -L "$root/.keel" ] || [ -L "$root/.keel/secrets" ]; then
+    ks_die 1 ".keel/secrets is a symbolic link; refusing to use it"
+  fi
+}
+
 ks_manifest_names() {
   local file line n=0 name
+  local -a words
   file="$(ks_manifest_path)"
+  ks_manifest_guard
   [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n+1))
-    set -- $line
-    [ $# -eq 0 ] && continue
-    case "$1" in '#'*) continue ;; esac
-    name="$1"
+    line="${line%$'\r'}"
+    read -r -a words <<< "$line"   # no globbing, unlike an unquoted expansion
+    [ ${#words[@]} -eq 0 ] && continue
+    case "${words[0]}" in '#'*) continue ;; esac
+    name="${words[0]}"
     if ks_valid_name "$name"; then printf '%s\n' "$name"
     else printf 'keel-secret: .keel/secrets line %d is not a valid name; ignored\n' "$n" >&2; fi
   done < "$file"
@@ -93,6 +104,7 @@ ks_manifest_names() {
 ks_manifest_add() { # name, [note]
   local file name="$1" note="${2:-}"
   file="$(ks_manifest_path)"
+  ks_manifest_guard
   if [ ! -f "$file" ]; then
     mkdir -p "$(dirname "$file")" || ks_die 1 "can't create $(dirname "$file")"
     {
@@ -100,7 +112,10 @@ ks_manifest_add() { # name, [note]
       printf '%s\n' "# To set one, ask the agent (it opens a password prompt) or run: keel-secret set NAME"
     } > "$file" || ks_die 1 "can't write $file"
   fi
-  awk -v n="$name" '$1==n{f=1} END{exit !f}' "$file" && return 0
+  awk -v n="$name" '{sub(/\r$/,"")} $1==n{f=1} END{exit !f}' "$file" && return 0
+  if [ -s "$file" ] && [ "$(tail -c1 "$file" | od -An -tx1 | tr -d ' \n')" != 0a ]; then
+    printf '\n' >> "$file"
+  fi
   if [ -n "$note" ]; then
     printf '%-28s' "$name" >> "$file"
     [ "${#name}" -ge 28 ] && printf ' ' >> "$file"
@@ -112,9 +127,16 @@ ks_manifest_add() { # name, [note]
 
 ks_self() { printf '%s/bin/keel-secret\n' "$KS_HOME"; }
 
+ks_quote() { # shell-quote one word; leave plain words readable
+  case "$1" in
+    ''|*[!A-Za-z0-9_./:=@%+-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 ks_dev_cmd() { # args...
-  local root; root="$(ks_root)"
-  printf "cd '%s' && '%s'" "$root" "$(ks_self)"
-  [ $# -gt 0 ] && printf ' %s' "$*"
+  printf "cd %s && %s" "$(ks_quote "$(ks_root)")" "$(ks_quote "$(ks_self)")"
+  local a
+  for a in "$@"; do printf ' %s' "$(ks_quote "$a")"; done
   printf '\n'
 }

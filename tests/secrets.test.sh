@@ -37,8 +37,8 @@ for n in a 1A A-B "A B" ""; do lib "$tmp/proj" ks_valid_name "$n"; check "core: 
 id="$(lib "$tmp/proj" ks_project_id)"
 check "core: id created" '^[0-9a-f]\{16\}$' "$id"
 common="$(git -C "$tmp/proj" rev-parse --git-common-dir)"; case "$common" in /*) ;; *) common="$tmp/proj/$common";; esac
-mode="$(stat -f %Lp "$common/keel-project-id" 2>/dev/null || stat -c %a "$common/keel-project-id")"
-check "core: id file mode 600" "600" "$mode"
+if [ "$(uname -s)" = Darwin ]; then mode="$(stat -f %Lp "$common/keel-project-id")"; else mode="$(stat -c %a "$common/keel-project-id")"; fi
+check "core: id file mode 600" "^600$" "$mode"
 check "core: id same from subdir" "$id" "$(lib "$tmp/proj/sub/dir" ks_project_id)"
 git -C "$tmp/proj" worktree add -q "$tmp/wt" -b wt-branch >/dev/null 2>&1
 check "core: id same from worktree" "$id" "$(lib "$tmp/wt" ks_project_id)"
@@ -52,10 +52,22 @@ check "core: outside git" '^path-[0-9a-f]\{16\}$' "$p1"
 check "core: outside git stable" "$p1" "$(lib "$tmp/plain" ks_project_id)"
 check "core: label" "proj" "$(lib "$tmp/proj/sub" ks_project_label)"
 check "core: account" "$id/API_KEY" "$(lib "$tmp/proj" ks_account API_KEY)"
-check "core: root from subdir" "proj" "$(lib "$tmp/proj/sub" ks_root)"
-check "core: manifest path" "/.keel/secrets" "$(lib "$tmp/proj" ks_manifest_path)"
+proot="$(cd "$tmp/proj" && pwd -P)"; wroot="$(cd "$tmp/wt" && pwd -P)"
+check "core: root" "^$proot$" "$(lib "$tmp/proj" ks_root)"
+check "core: root from subdir" "^$proot$" "$(lib "$tmp/proj/sub/dir" ks_root)"
+check "core: manifest path" "^$proot/.keel/secrets$" "$(lib "$tmp/proj" ks_manifest_path)"
+check "core: manifest path from subdir" "^$proot/.keel/secrets$" "$(lib "$tmp/proj/sub/dir" ks_manifest_path)"
+check "core: worktree has its own root" "^$wroot$" "$(lib "$tmp/wt" ks_root)"
+check "core: worktree manifest path" "^$wroot/.keel/secrets$" "$(lib "$tmp/wt/" ks_manifest_path)"
+check "core: worktree shares id, differs in root" "$id" "$(lib "$tmp/wt" ks_project_id)"
 check "core: self" "/bin/keel-secret" "$(lib "$tmp/proj" ks_self)"
-check "core: dev cmd" "' && '.*/bin/keel-secret' set A" "$(lib "$tmp/proj" ks_dev_cmd set A)"
+check "core: dev cmd" "^cd $proot && .*/bin/keel-secret set A$" "$(lib "$tmp/proj" ks_dev_cmd set A)"
+# dev command survives odd folder names and args when pasted into a shell
+odd="$tmp/o'dd proj"; git init -q "$odd"
+mkdir -p "$tmp/stub/bin"; printf '#!/bin/sh\nprintf "%%s" "$(pwd -P)"; for a in "$@"; do printf "|%%s" "$a"; done; echo\n' > "$tmp/stub/bin/keel-secret"; chmod 755 "$tmp/stub/bin/keel-secret"
+oddroot="$(cd "$odd" && pwd -P)"
+cmd="$(cd "$odd" && KS_HOME="$tmp/stub" bash -c '. "$1/lib/secret/common.sh"; ks_dev_cmd set "A'"'"'B" "x y"' _ "$ROOT")"
+check "core: dev cmd quoting round trip" "^$oddroot|set|A'B|x y$" "$(cd "$tmp" && bash -c "$cmd")"
 
 # symlinked id file
 git init -q "$tmp/sym"; : > "$tmp/target"
@@ -90,6 +102,24 @@ check "core: manifest names skip comments and invalid" "GOOD" "$(lib "$tmp/m2" k
 check "core: manifest invalid warns with line number" "line 3" "$(lib "$tmp/m2" ks_manifest_names 2>&1 >/dev/null)"
 check "core: manifest warning omits content" "" "$(lib "$tmp/m2" ks_manifest_names 2>&1 >/dev/null | grep 'bad-name')"
 check "core: manifest names missing file" "" "$(lib "$tmp/plain" ks_manifest_names 2>&1)"
+
+check "core: manifest glob not expanded" "" "$(mkdir -p "$tmp/g/.keel" && cd "$tmp/g" && git init -q . && : > ZFILE && printf '*\nZ*\n' > .keel/secrets && lib "$tmp/g" ks_manifest_names 2>/dev/null)"
+git init -q "$tmp/crlf"; mkdir -p "$tmp/crlf/.keel"; printf '# c\r\nONE\r\nTWO  # n\r\n' > "$tmp/crlf/.keel/secrets"
+check "core: manifest CRLF" "ONE TWO" "$(lib "$tmp/crlf" ks_manifest_names 2>&1 | tr '\n' ' ' | sed 's/ $//')"
+lib "$tmp/crlf" ks_manifest_add ONE; check "core: manifest add sees CRLF name" "1" "$(grep -c '^ONE' "$tmp/crlf/.keel/secrets")"
+git init -q "$tmp/nonl"; mkdir -p "$tmp/nonl/.keel"; printf 'LAST' > "$tmp/nonl/.keel/secrets"
+lib "$tmp/nonl" ks_manifest_add NEW
+check "core: manifest add after no trailing newline" "LAST NEW" "$(lib "$tmp/nonl" ks_manifest_names | tr '\n' ' ' | sed 's/ $//')"
+# symlinked .keel or .keel/secrets is refused for read and write
+git init -q "$tmp/lk1"; : > "$tmp/lk-target"; mkdir -p "$tmp/lk-dir"; ln -s "$tmp/lk-dir" "$tmp/lk1/.keel"
+lib "$tmp/lk1" ks_manifest_add X >/dev/null 2>&1; check "core: symlinked .keel add refused" "1" "$?"
+lib "$tmp/lk1" ks_manifest_names >/dev/null 2>&1; check "core: symlinked .keel read refused" "1" "$?"
+check "core: symlinked .keel target untouched" "" "$(ls "$tmp/lk-dir")"
+git init -q "$tmp/lk2"; mkdir -p "$tmp/lk2/.keel"; ln -s "$tmp/lk-target" "$tmp/lk2/.keel/secrets"
+lib "$tmp/lk2" ks_manifest_add X >/dev/null 2>&1; check "core: symlinked secrets add refused" "1" "$?"
+lib "$tmp/lk2" ks_manifest_names >/dev/null 2>&1; check "core: symlinked secrets read refused" "1" "$?"
+check "core: symlinked secrets message" "is a symbolic link; refusing" "$(lib "$tmp/lk2" ks_manifest_names 2>&1)"
+check "core: symlinked secrets target untouched" "" "$(cat "$tmp/lk-target")"
 
 # symlinked invocation resolves the plugin root
 ln -s "$ROOT/bin/keel-secret" "$tmp/shim"
