@@ -877,6 +877,18 @@ check "paste: public key"       '' "$(paste_hook '-----BEGIN PUBLIC KEY-----')"
 check "paste: allow marker"     '' "$(paste_hook "$k_gh #allow-secret")"
 check "paste: off switch"       '' "$(KEEL_SECRETS=off paste_hook "$k_gh")"
 check "paste: no prompt field"  '' "$(printf '{}' | "$HOOKS/secrets-paste.sh")"
+# I8 (item 14): the block names the full command, with the plugin's absolute path, quoted for a shell
+reason() { jq -r '.reason // empty'; }
+check "paste: reason gives the plugin's absolute command" "or run /opt/keel/1.0/bin/keel-secret set NAME in your terminal (add --stdin < file for a key file)" "$(CLAUDE_PLUGIN_ROOT=/opt/keel/1.0 paste_hook "$k_gh" | reason)"
+check "paste: path with a space is quoted" "run '/Users/a b/keel/bin/keel-secret' set NAME in" "$(CLAUDE_PLUGIN_ROOT='/Users/a b/keel' paste_hook "$k_gh" | reason)"
+check "paste: path with an apostrophe is quoted" "run '/x/o'\\\\''k/bin/keel-secret' set NAME in" "$(CLAUDE_PLUGIN_ROOT="/x/o'k" paste_hook "$k_gh" | reason)"
+check "paste: non-ASCII path is escaped" "run \$'/Users/Jos\\\\xc3\\\\xa9/bin/keel-secret' set NAME in" "$(CLAUDE_PLUGIN_ROOT="/Users/José" paste_hook "$k_gh" | reason)"
+check "paste: without the plugin root, the bare name" "or run keel-secret set NAME in your terminal" "$(env -u CLAUDE_PLUGIN_ROOT bash -c 'jq -cn --arg p "$1" "{prompt:\$p}" | "$2"' _ "$k_gh" "$HOOKS/secrets-paste.sh" | reason)"
+check "paste: the rest of the reason is kept" "rotate the key if it is live. To send it anyway, add #allow-secret to your message." "$(CLAUDE_PLUGIN_ROOT=/opt/keel paste_hook "$k_gh" | reason)"
+# M15 (item 20): AWS's published example key, which ends in EXAMPLE, is not blocked; a real key after it is
+k_awsx="AK""IA""IOSFODNN7""EXAMPLE"
+check "paste: AWS example key passes"          ''                   "$(paste_hook "aws configure uses $k_awsx in the docs")"
+check "paste: real AWS key after the example"  'an AWS access key'  "$(paste_hook "example $k_awsx, mine is $k_aws")"
 
 
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"

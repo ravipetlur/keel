@@ -18,14 +18,16 @@ case "$prompt" in *'#allow-secret'*) exit 0 ;; esac
 # Rows may contain '|' themselves: it works because read's last variable takes the rest of the line.
 # Anthropic and OpenAI candidates must also contain a digit (ordinary hyphenated words have none);
 # a candidate without one is skipped and the scan continues, so a real key later in the prompt still blocks.
+# AWS's published example key ends in EXAMPLE: that candidate is skipped too.
 kind=
 while IFS='|' read -r k re; do
-  need_digit=
+  need_digit=; not_example=
   case $k in "an Anthropic"*|"an OpenAI"*) need_digit=1 ;; esac
+  case $k in "an AWS"*) not_example=1 ;; esac
   rest=$prompt
   while [[ $rest =~ $re ]]; do
     m=${BASH_REMATCH[0]}
-    if [ -z "$need_digit" ] || [[ $m =~ [0-9] ]]; then kind=$k; break 2; fi
+    if { [ -z "$need_digit" ] || [[ $m =~ [0-9] ]]; } && { [ -z "$not_example" ] || [[ $m != *EXAMPLE ]]; }; then kind=$k; break 2; fi
     rest=${rest#*"$m"}
   done
 done <<'PATTERNS'
@@ -40,5 +42,23 @@ a private key|-----BEGIN ([A-Z]+ )*PRIVATE KEY-----
 PATTERNS
 [ -n "$kind" ] || exit 0
 
-reason="[keel secrets] Your message was not sent: it contains what looks like $kind. Store it outside the chat: ask me to open a password prompt for it, or run keel-secret set NAME in your terminal (add --stdin < file for a key file). Claude Code may already have saved the message to local history, so rotate the key if it is live. To send it anyway, add #allow-secret to your message."
+# bin/ isn't on the developer's terminal PATH (unless they ran keel-secret install): name the plugin's own
+# copy by its absolute path, quoted for a shell, with any byte outside printable ASCII escaped.
+cmd=keel-secret
+if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+  cmd="$CLAUDE_PLUGIN_ROOT/bin/keel-secret"
+  case "$cmd" in
+    *[!\ -~]*)
+      q="\$'"
+      for h in $(printf '%s' "$cmd" | od -An -tx1 -v); do
+        b=$((16#$h))
+        if [ "$b" -eq 92 ]; then q="$q\\\\"; elif [ "$b" -eq 39 ]; then q="$q\\'"
+        elif [ "$b" -ge 32 ] && [ "$b" -le 126 ]; then printf -v c "\\x$h"; q="$q$c"
+        else q="$q\\x$h"; fi
+      done
+      cmd="$q'" ;;
+    *[!A-Za-z0-9_./:=@%+-]*) cmd="'$(printf '%s' "$cmd" | sed "s/'/'\\\\''/g")'" ;;
+  esac
+fi
+reason="[keel secrets] Your message was not sent: it contains what looks like $kind. Store it outside the chat: ask me to open a password prompt for it, or run $cmd set NAME in your terminal (add --stdin < file for a key file). Claude Code may already have saved the message to local history, so rotate the key if it is live. To send it anyway, add #allow-secret to your message."
 jq -cn --arg r "$reason" '{decision:"block",reason:$r,hookSpecificOutput:{hookEventName:"UserPromptSubmit",suppressOriginalPrompt:true}}'
