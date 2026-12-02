@@ -24,6 +24,7 @@ while IFS="$TAB" read -r op acct a b; do
          printf '%s' "$acct" | base64 "$d" > "$store/dialog-text"
          m="${KEEL_FAKE_DIALOG:-cancel}"
          case "$m" in
+           unavailable) echo 'err dialog-unavailable' ;;
            value:*) echo "val $(printf '%s' "${m#value:}" | base64 | tr -d '\n')" ;;
            cancel) echo cancelled ;;
            timeout) echo timeout ;;

@@ -442,7 +442,10 @@ for os in macos linux windows; do
   check_rc "dialog $os: empty refused" "1" "$rc"
   out="$(cd "$p" && dks KEEL_FAKE_DIALOG="value:$V2" "$ROOT/bin/keel-secret" set UNI --why $'bad\nwhy\033[31m' </dev/null 2>&1)"; rc=$?; seen="$seen$out"
   check_rc "dialog $os: odd why still stores" "0" "$rc"
-  check "dialog $os: why sanitized to one line" "Why: bad why.\[31m" "$(cat "$KEEL_FAKE_STORE/dialog-text" | tr '\n' ' ' | sed 's/Why: bad/Why: bad/')"
+  wt="$(cat "$KEEL_FAKE_STORE/dialog-text")"
+  check "dialog $os: why is exactly one line" "^1$" "$(printf '%s\n' "$wt" | grep -c '^Why:')"
+  check "dialog $os: why line sanitized" "^Why: bad why?\[31m$" "$(printf '%s\n' "$wt" | grep '^Why:')"
+  check "dialog $os: injected text not on its own line" "" "$(printf '%s\n' "$wt" | grep '^why')"
   check "dialog $os: odd value round trip" "same" "$(rt "$p" UNI "$V2")"
   modes="cancel:cancelled sandbox:sandbox timeout:timeout headless:headless"
   for m in $modes; do
@@ -466,6 +469,43 @@ export KEEL_SECRET_OS=linux KEEL_FAKE_STORE="$tmp/dstore-linux"
 out="$(cd "$tmp/d-linux" && env -u DISPLAY -u WAYLAND_DISPLAY KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set NODISP </dev/null 2>&1)"; rc=$?; seen="$seen$out"
 check_rc "dialog linux: no display exit 3" "3" "$rc"
 check "dialog linux: no display is headless" "^keel-secret: needs-developer: headless$" "$(printf '%s\n' "$out" | sed -n 1p)"
+# linux: zenity gets the full prompt and hides the text; kdialog works without zenity
+export KEEL_SECRET_OS=linux KEEL_FAKE_STORE="$tmp/dstore-linux"
+rm -f "$KEEL_FAKE_STORE/dialog-calls"
+out="$(cd "$tmp/d-linux" && env -u SSH_CONNECTION DISPLAY=:99 KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set ZEN --why "Stripe checkout" </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+check "dialog linux: zenity hides the text" "hide=1" "$(cat "$KEEL_FAKE_STORE/dialog-calls")"
+check "dialog linux: zenity full prompt has why and privacy line" "Why: Stripe checkout" "$(cat "$KEEL_FAKE_STORE/dialog-text")"
+check "dialog linux: zenity full prompt last line" "never shown to the AI" "$(cat "$KEEL_FAKE_STORE/dialog-text")"
+mkdir -p "$tmp/kdbin"
+ln -sf "$ROOT/tests/fakes/kdialog" "$tmp/kdbin/kdialog"; ln -sf "$ROOT/tests/fakes/secret-tool" "$tmp/kdbin/secret-tool"
+printf '#!/bin/sh\nif [ "${KEEL_FAKE_TIMEOUT:-}" = 1 ]; then exit 124; fi\nshift\nexec "$@"\n' > "$tmp/kdbin/timeout"; chmod 755 "$tmp/kdbin/timeout"
+ksk() { (cd "$tmp/d-linux" && env -u SSH_CONNECTION PATH="$tmp/kdbin:/usr/bin:/bin" DISPLAY=:99 "$@" "$ROOT/bin/keel-secret" set KDE --why "Stripe checkout" </dev/null 2>&1); }
+rm -f "$KEEL_FAKE_STORE/dialog-calls"
+out="$(ksk KEEL_FAKE_DIALOG="value:$V1")"; rc=$?; seen="$seen$out"
+check_rc "dialog linux: kdialog stores" "0" "$rc"
+check "dialog linux: kdialog was the one asked" "call kdialog" "$(cat "$KEEL_FAKE_STORE/dialog-calls")"
+check "dialog linux: kdialog full prompt" "Why: Stripe checkout" "$(cat "$KEEL_FAKE_STORE/dialog-text")"
+out="$(ksk KEEL_FAKE_DIALOG=cancel)"; rc=$?
+check "dialog linux: kdialog cancel" "^keel-secret: needs-developer: cancelled$" "$(printf '%s\n' "$out" | sed -n 1p)"
+out="$(ksk KEEL_FAKE_DIALOG=headless)"; rc=$?
+check "dialog linux: kdialog failure is headless" "^keel-secret: needs-developer: headless$" "$(printf '%s\n' "$out" | sed -n 1p)"
+out="$(ksk KEEL_FAKE_DIALOG="value:$V1" KEEL_FAKE_TIMEOUT=1)"; rc=$?
+check "dialog linux: kdialog timeout (124) is timeout" "^keel-secret: needs-developer: timeout$" "$(printf '%s\n' "$out" | sed -n 1p)"
+
+# windows: the dialog code failing to load is headless plus one fixed hint line
+export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/dstore-windows" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+out="$(cd "$tmp/d-windows" && KEEL_FAKE_DIALOG=unavailable "$ROOT/bin/keel-secret" set NOPE2 </dev/null 2>&1)"; rc=$?
+check_rc "dialog windows: unavailable exit 3" "3" "$rc"
+check "dialog windows: unavailable machine line first" "^keel-secret: needs-developer: headless$" "$(printf '%s\n' "$out" | sed -n 1p)"
+check "dialog windows: unavailable hint second" "^keel-secret: the Windows password dialog could not be loaded$" "$(printf '%s\n' "$out" | sed -n 2p)"
+
+# the account is resolved before anything is asked: a bad project id never opens a dialog
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/dstore-macos"
+git init -q "$tmp/d-badid"; : > "$tmp/d-badid-target"; ln -s "$tmp/d-badid-target" "$tmp/d-badid/.git/keel-project-id"
+rm -f "$KEEL_FAKE_STORE/dialog-calls"
+out="$(cd "$tmp/d-badid" && env -u SSH_CONNECTION KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set EARLY </dev/null 2>&1)"; rc=$?
+check_rc "dialog: account failure exits 1" "1" "$rc"
+check "dialog: account failure asks nothing" "" "$(cat "$KEEL_FAKE_STORE/dialog-calls" 2>/dev/null)"
 export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/dstore-windows" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
 out="$(cd "$tmp/d-windows" && KEEL_FAKE_DIALOG=cancel "$ROOT/bin/keel-secret" set API_KEY extra </dev/null 2>&1)"; rc=$?
 check_rc "dialog: stray argument exit 2" "2" "$rc"

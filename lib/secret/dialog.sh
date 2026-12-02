@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Native password dialogs for `keel-secret set`. Sourced by bin/keel-secret; bash 3.2 compatible.
 # ks_dialog NAME LABEL WHY writes the value to stdout and returns 0, otherwise:
-#   10 sandbox blocked it, 11 no dialog can open (headless), 12 cancelled, 13 timed out.
+#   10 sandbox blocked it, 11 no dialog can open (headless), 12 cancelled, 13 timed out,
+#   14 headless because the Windows dialog could not be loaded (the caller adds a hint).
 # The prompt text holds no value. The value comes back on the helper's stdout only, never argv.
 
 ks_dialog_text() { # name label why
@@ -14,7 +15,7 @@ _d_macos() { # text
   local errf out rc code
   [ -z "${SSH_CONNECTION:-}" ] || return 11
   command -v osascript >/dev/null 2>&1 || return 11
-  errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX")" || return 11
+  errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX" 2>/dev/null)" || return 11
   out="$(osascript - "$1" 2>"$errf" <<'APPLESCRIPT'
 on run argv
   set r to display dialog (item 1 of argv) default answer "" with hidden answer with title "keel" giving up after 300
@@ -37,11 +38,14 @@ APPLESCRIPT
 }
 
 _d_linux() { # text
-  local out rc title
+  local out rc errf
   [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || return 11
   if command -v zenity >/dev/null 2>&1; then
-    title="$(printf '%s' "$1" | tr '\n' ' ')"
-    out="$(zenity --password --timeout=300 --title="$title" 2>/dev/null)"; rc=$?
+    errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX" 2>/dev/null)" || return 11
+    out="$(zenity --entry --hide-text --title=keel --text="$1" --timeout=300 2>"$errf")"; rc=$?
+    # zenity exits 1 for Cancel and also when GTK can't open the display; only its stderr tells.
+    if [ "$rc" -eq 1 ] && grep -q 'cannot open display\|Gtk-WARNING\|Gtk-CRITICAL' "$errf"; then rc=255; fi
+    rm -f "$errf"
     case "$rc" in
       0) printf '%s' "$out"; out=; return 0 ;;
       1) return 12 ;;
@@ -50,17 +54,20 @@ _d_linux() { # text
     esac
   fi
   if command -v kdialog >/dev/null 2>&1; then
-    out="$(kdialog --password "$1" --title keel 2>/dev/null)"; rc=$?
+    local t=
+    command -v timeout >/dev/null 2>&1 && t="timeout 300"
+    out="$($t kdialog --password "$1" --title keel 2>/dev/null)"; rc=$?
     case "$rc" in
       0) printf '%s' "$out"; out=; return 0 ;;
       1) return 12 ;;
+      124) return 13 ;;
       *) return 11 ;;
     esac
   fi
   return 11
 }
 
-_d_windows() { # text; needs backend-windows.sh loaded (_w_ps, _w_dec)
+_d_windows() { # text; needs backend-windows.sh loaded (_w_ps, _w_enc, _w_dec)
   local resp
   resp="$(printf 'ask\t%s\n' "$(printf '%s' "$1" | _w_enc)" | _w_ps | head -n 1)"
   resp="${resp%$'\r'}"
@@ -68,6 +75,7 @@ _d_windows() { # text; needs backend-windows.sh loaded (_w_ps, _w_dec)
     "val "*) printf '%s' "${resp#val }" | _w_dec; resp=; return 0 ;;
     cancelled) return 12 ;;
     timeout) return 13 ;;
+    "err dialog-unavailable") return 14 ;;
     *) return 11 ;;
   esac
 }

@@ -7,6 +7,7 @@
 #   del ACCOUNT                     -> ok | missing
 #   has ACCOUNT                     -> yes | no
 #   ask PROMPT_B64                  -> val VALUE_B64 | cancelled | timeout | headless
+#                                      | err dialog-unavailable (the dialog code did not compile or load)
 #     (a password dialog; compiled only when an ask arrives; the value stays inside C#)
 # Credentials are generic, persisted per machine, target "keel:<account>". Error text never
 # includes request contents.
@@ -146,12 +147,28 @@ function Initialize-KeelDialog {
     Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
 using System;
 using System.Drawing;
+using System.Threading;
 using System.Windows.Forms;
 public static class KeelDialog {
   // One "ask PROMPT_B64" line in, one response line out:
   //   val <base64 of UTF-8> | cancelled | timeout | headless
   // The typed value exists only in this method; it never goes through PowerShell.
   public static string Ask(string line) {
+    try {
+      if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA) return AskCore(line);
+      // WinForms needs an STA thread; Windows PowerShell 5.1 is STA already, so this is a guard.
+      string result = "headless";
+      Thread t = new Thread(delegate() { result = AskCore(line); });
+      t.SetApartmentState(ApartmentState.STA);
+      t.Start();
+      t.Join();
+      return result;
+    } catch (Exception) {
+      return "headless";
+    }
+  }
+
+  static string AskCore(string line) {
     try {
       if (!Environment.UserInteractive) return "headless";
       string[] f = line.TrimEnd('\r').Split('\t');
@@ -171,18 +188,23 @@ public static class KeelDialog {
         form.MaximizeBox = false;
         form.ShowInTaskbar = true;
         form.TopMost = true;
-        form.ClientSize = new Size(420, 210);
+        form.AutoScaleMode = AutoScaleMode.Dpi;
+        form.AutoScaleDimensions = new SizeF(96F, 96F);
         label.Text = prompt.Replace("\r\n", "\n").Replace("\n", "\r\n");
-        label.AutoSize = false;
-        label.SetBounds(12, 12, 396, 110);
+        label.AutoSize = true;
+        label.MaximumSize = new Size(396, 0);
+        label.Location = new Point(12, 12);
+        int labelH = label.GetPreferredSize(new Size(396, 0)).Height;
+        int boxY = 12 + labelH + 12;
         box.UseSystemPasswordChar = true;
-        box.SetBounds(12, 130, 396, 24);
+        box.SetBounds(12, boxY, 396, 24);
         ok.Text = "OK";
         ok.DialogResult = DialogResult.OK;
-        ok.SetBounds(240, 168, 80, 28);
+        ok.SetBounds(240, boxY + 38, 80, 28);
         cancel.Text = "Cancel";
         cancel.DialogResult = DialogResult.Cancel;
-        cancel.SetBounds(328, 168, 80, 28);
+        cancel.SetBounds(328, boxY + 38, 80, 28);
+        form.ClientSize = new Size(420, boxY + 38 + 28 + 12);
         form.Controls.Add(label);
         form.Controls.Add(box);
         form.Controls.Add(ok);
@@ -222,14 +244,14 @@ if ($MyInvocation.ExpectingInput) {
   foreach ($line in $input) {
     if (([string]$line).StartsWith("ask`t")) {
       Initialize-KeelDialog
-      if ($script:dialogReady) { $out.WriteLine([KeelDialog]::Ask([string]$line)) } else { $out.WriteLine("headless") }
+      if ($script:dialogReady) { $out.WriteLine([KeelDialog]::Ask([string]$line)) } else { $out.WriteLine("err dialog-unavailable") }
     } else { $out.WriteLine([KeelStore]::Handle([string]$line)) }
   }
 } else {
   while ($null -ne ($line = [Console]::In.ReadLine())) {
     if ($line.StartsWith("ask`t")) {
       Initialize-KeelDialog
-      if ($script:dialogReady) { $out.WriteLine([KeelDialog]::Ask($line)) } else { $out.WriteLine("headless") }
+      if ($script:dialogReady) { $out.WriteLine([KeelDialog]::Ask($line)) } else { $out.WriteLine("err dialog-unavailable") }
     } else { $out.WriteLine([KeelStore]::Handle($line)) }
   }
 }
