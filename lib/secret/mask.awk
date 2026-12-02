@@ -33,17 +33,32 @@ BEGIN {
   }
   delete recs; delete parts
 }
+# Find every occurrence of every piece in the ORIGINAL line (overlaps included), merge the
+# covered ranges, and print one token per merged range. The token names the longest piece
+# that starts at the range's first byte. Pieces are sorted longest first, so the first
+# piece recorded at a start position is the longest one.
 {
   line = $0
+  len = length(line)
+  hits = 0
+  delete E; delete O
   for (i = 1; i <= n; i++) {
-    if (index(line, P[i]) == 0) continue
-    out = ""; rest = line
-    while ((k = index(rest, P[i])) > 0) {
-      out = out substr(rest, 1, k - 1) T[i]
-      rest = substr(rest, k + L[i])
+    off = 0
+    while ((k = index(substr(line, off + 1), P[i])) > 0) {
+      s = off + k
+      if (!(s in E)) { E[s] = s + L[i] - 1; O[s] = i; hits++ }
+      off = s
     }
-    line = out rest
   }
-  print line
+  if (hits == 0) { print line; fflush(); next }
+  out = ""; pos = 1; plain = 1
+  while (pos <= len) {
+    if (!(pos in E)) { pos++; continue }
+    out = out substr(line, plain, pos - plain) T[O[pos]]
+    end = E[pos]; q = pos + 1
+    while (q <= end + 1 && q <= len) { if ((q in E) && E[q] > end) end = E[q]; q++ }
+    pos = end + 1; plain = pos
+  }
+  print out substr(line, plain)
   fflush()
 }

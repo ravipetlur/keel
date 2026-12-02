@@ -317,12 +317,51 @@ for os in macos linux windows; do
   check "$os: run stray arg by position" "unexpected argument #3" "$out"
   printf 'in\n' | ks "$r" run --only API_KEY -- cat >"$tmp/run.out" 2>&1
   check "$os: run passes stdin through" "^in$" "$(cat "$tmp/run.out")"
-  check "$os: run leaves no temp dir" "" "$(ls "$tmp/rt-$os")"
-  (cd "$r" && TMPDIR="$tmp/rt-$os" exec "$ROOT/bin/keel-secret" run --only API_KEY -- sleep 30) >/dev/null 2>&1 & rpid=$!
-  sleep 1
-  check "$os: run temp dir while running" "." "$(ls "$tmp/rt-$os")"
-  kill -TERM "$rpid"; wait "$rpid" 2>/dev/null; check_rc "$os: run TERM exits 143" "143" "$?"
-  check "$os: run TERM leaves no temp dir" "" "$(ls "$tmp/rt-$os")"
+  rtd="$tmp/rt-$os"
+  (cd "$r" && TMPDIR="$rtd" "$ROOT/bin/keel-secret" run --only API_KEY -- true) >/dev/null 2>&1
+  check "$os: run leaves no temp dir after success" "" "$(ls "$rtd")"
+  (cd "$r" && TMPDIR="$rtd" "$ROOT/bin/keel-secret" run --only API_KEY -- no-such-command-keel) >/dev/null 2>&1
+  check "$os: run leaves no temp dir after 127" "" "$(ls "$rtd")"
+  # control bytes (0x1E, 0x1F) inside a value
+  V5=$'pre\036LEAKEDPART\037RESTOFSECRETxx'
+  capin "$V5" ks "$r" set CTL --stdin
+  export EXPECT="$V5"; runo CTL sh -c '[ "$CTL" = "$EXPECT" ] && echo same'; unset EXPECT
+  check "$os: run control-byte value injected exactly" "^same$" "$out"
+  runo CTL sh -c 'printf "%s\n" "$CTL"'
+  check "$os: run control-byte value masks each piece" "^pre.\[masked:CTL\].\[masked:CTL\]$" "$out"
+  check "$os: run control-byte value leaks nothing" "" "$(printf '%s' "$out" | grep -e LEAKEDPART -e RESTOFSECRET)"
+  # overlapping values: no fragment of either survives
+  capin xxxxxxxxSHARED12 ks "$r" set OA --stdin
+  capin SHARED12yyyyyyyy ks "$r" set OB --stdin
+  capin zzzzzzzzzz ks "$r" set OC --stdin
+  runo OA,OB sh -c 'echo "$OA" | cut -c1-8 >/dev/null; echo "xxxxxxxxSHARED12yyyyyyyy"'
+  check "$os: run partial overlap masked" '^\[masked:OA\]$' "$out"
+  runo OA,OB,OC sh -c 'echo "aa${OA}bb ${OB} ${OC}${OA}${OB}"'
+  check "$os: run mixed overlaps and back-to-back" '^aa\[masked:OA\]bb \[masked:OB\] \[masked:OC\]$' "$out"
+  # a child that spawns a grandchild; INT and TERM to the whole process group (own group via set -m)
+  printf 'echo $$ > "$1"\nsleep 30\n' > "$tmp/gc.sh"
+  for sig in INT TERM; do
+    rm -f "$tmp/ready-$os" "$tmp/rrc-$os"
+    ( set -m
+      ( cd "$r" && TMPDIR="$rtd" exec "$ROOT/bin/keel-secret" run --only API_KEY -- \
+          sh -c 'sh "$1" "$2"; echo after' _ "$tmp/gc.sh" "$tmp/ready-$os" ) >/dev/null 2>&1 &
+      rpid=$!
+      for _ in $(seq 100); do [ -s "$tmp/ready-$os" ] && break; sleep 0.1; done
+      kill -$sig -- "-$rpid" 2>/dev/null
+      for _ in $(seq 100); do kill -0 "$rpid" 2>/dev/null || break; sleep 0.1; done
+      wait "$rpid" 2>/dev/null; echo $? > "$tmp/rrc-$os" )
+    gpid="$(cat "$tmp/ready-$os" 2>/dev/null)"
+    check "$os: run $sig test child started" "^[0-9][0-9]*$" "$gpid"
+    [ "$sig" = INT ] && want=130 || want=143
+    check_rc "$os: run $sig exit code" "$want" "$(cat "$tmp/rrc-$os" 2>/dev/null)"
+    kill -0 "$gpid" 2>/dev/null; check_rc "$os: run $sig leaves no grandchild" "1" "$?"
+    check "$os: run $sig leaves no temp dir" "" "$(ls "$rtd")"
+  done
+  # a failing masker is reported, not hidden
+  mk="$tmp/mk-$os"; mkdir -p "$mk/bin" "$mk/lib"; cp "$ROOT/bin/keel-secret" "$mk/bin/"; cp -R "$ROOT/lib/secret" "$mk/lib/"; rm "$mk/lib/secret/mask.awk"
+  cap bash -c 'cd "$1" && "$2" run --only API_KEY -- true' _ "$r" "$mk/bin/keel-secret"
+  check_rc "$os: run masker failure exits 1" "1" "$rc"
+  check "$os: run masker failure message" "^keel-secret: output masking failed$" "$out"
 done
 
 # macos: sandboxed write and delete, failed write over an existing item
@@ -369,7 +408,7 @@ for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "keel-b64:$(printf '%s' "$V2"
   vb64="$(printf '%s' "$v" | base64 | tr -d '\n')"
   case "$seen" in *"$vhex"*|*"$vb64"*) leaked=leak ;; esac
 done
-case "$seen" in *SENTINEL*|*deadbeef00112233*|*keel-b64:*) leaked=leak ;; esac
+case "$seen" in *LEAKEDPART*|*RESTOFSECRET*|*SENTINEL*|*deadbeef00112233*|*keel-b64:*) leaked=leak ;; esac
 check "no leak: all captured output" "" "$leaked"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
