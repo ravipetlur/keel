@@ -74,9 +74,10 @@ for n in $names1; do
   case "$out" in *SENTINEL*) m=1 ;; *) m=0 ;; esac
   check "$n: no SENTINEL in output" "$m"
 done
-# Values past one store's limit: a 4 KB value (ASCII, and non-ASCII) must be stored exactly or refused
-# with exit 1, never stored truncated, and a refused overwrite must leave the earlier value intact.
-# Expected exit per OS: macOS 1 (one `security -i` line), Windows 1 (2560 bytes), Linux 0.
+# Values past one store's limit: a 4 KB value (ASCII, and non-ASCII) and a 9 KB value must be stored
+# exactly or refused with exit 1, never stored truncated, and a refused overwrite must leave the earlier
+# value intact. Expected exit per OS for 4 KB: macOS 1 (one `security -i` line), Windows 1 (2560
+# bytes), Linux 0. 9 KB is refused everywhere (Linux: secret-tool reads at most 8,192 bytes).
 case "$(uname -s)" in
   Darwin) want_rc=1; os=macos ;;
   MINGW*|MSYS*) want_rc=1; os=windows ;;
@@ -85,16 +86,21 @@ esac
 KEEP='keep-SENTINEL-previous-value'
 HUGE="SENTINEL"; while [ "${#HUGE}" -lt 4096 ]; do HUGE="${HUGE}abcdefghij0123456789"; done; HUGE="${HUGE:0:4096}"
 HUGEU="SENTINEL-"; k=0; while [ "$k" -lt 460 ]; do HUGEU="${HUGEU}é…ü-x"; k=$((k+1)); done   # about 4 KB, non-ASCII
-for kind in ascii nonascii; do
-  if [ "$kind" = ascii ]; then big="$HUGE"; else big="$HUGEU"; fi
+HUGE9="SENTINEL$(head -c 9000 /dev/zero | tr '\0' 'n')"                                      # 9 KB
+for kind in ascii nonascii nine; do
+  case "$kind" in ascii) big="$HUGE"; w="$want_rc"; sz=4 ;; nonascii) big="$HUGEU"; w="$want_rc"; sz=4 ;; nine) big="$HUGE9"; w=1; sz=9 ;; esac
   set_value T11_HUGE "$KEEP"; check "T11_HUGE $kind: set small value first" "$?"
   err="$(printf '%s' "$big" | ks set T11_HUGE --stdin 2>&1 >/dev/null)"; rc=$?
-  [ "$rc" -eq "$want_rc" ]; check "T11_HUGE $kind: 4 KB set exits $want_rc on $os (got $rc)" "$?"
+  [ "$rc" -eq "$w" ]; check "T11_HUGE $kind: $sz KB set exits $w on $os (got $rc)" "$?"
   if [ "$rc" -eq 0 ]; then want="$big"; else want="$KEEP"; fi
   out="$(cd "$proj" && EXPECT="$want" "$KS" run --only T11_HUGE -- sh -c '[ "$T11_HUGE" = "$EXPECT" ] && echo ok' 2>/dev/null)"
   [ "$out" = ok ]; check "T11_HUGE $kind: stored exactly or old value intact (never truncated)" "$?"
-  if [ "$want_rc" -eq 1 ]; then
-    case "$os" in macos) pat='T11_HUGE is too long for the macOS Keychain (about [0-9]* bytes max for this name, or about [0-9]* for non-ASCII; the value was not stored)' ;; *) pat='T11_HUGE is too large for' ;; esac
+  if [ "$w" -eq 1 ]; then
+    case "$os" in
+      macos) pat='T11_HUGE is too long for the macOS Keychain (about [0-9]* bytes max for this name, or about [0-9]* for non-ASCII; the value was not stored)' ;;
+      linux) pat='T11_HUGE is too long for the Secret Service (8191 bytes max; the value was not stored)' ;;
+      *) pat='T11_HUGE is too large for' ;;
+    esac
     printf '%s' "$err" | grep -q -- "$pat"; check "T11_HUGE $kind: refusal message" "$?"
   fi
   # macOS: the stated limits are real. Store exactly N ASCII bytes, and exactly M non-ASCII bytes.
@@ -115,7 +121,7 @@ for kind in ascii nonascii; do
     fi
   fi
 done
-HUGE=; HUGEU=; big=; want=; KEEP=; fit=; fitu=
+HUGE=; HUGEU=; HUGE9=; big=; want=; KEEP=; fit=; fitu=
 v=; BIGA=; BIGU=; V1=; V2=; V3=; V4=
 pid="$(cat "$proj/.git/keel-project-id" 2>/dev/null)"
 

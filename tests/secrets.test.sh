@@ -471,6 +471,62 @@ export KEEL_SECRET_OS=linux
 capin "$V1" env KEEL_FAKE_NO_DBUS=1 bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$tmp/b-linux" "$ROOT/bin/keel-secret"
 check_rc "linux: no dbus exits 4" "4" "$rc"
 
+# linux: secret-tool keeps only the first 8,192 bytes of stdin and still exits 0, so keel refuses
+# 8,192 bytes or more before writing, and reads every write back
+export KEEL_SECRET_OS=linux KEEL_FAKE_STORE="$tmp/store-lbig"
+git init -q "$tmp/l-big"; lb="$tmp/l-big"
+capin "$V1" ks "$lb" set API_KEY --stdin
+big9="SENTINEL$(head -c 9000 /dev/zero | tr '\0' 'n')"
+capin "$big9" ks "$lb" set API_KEY --stdin
+check_rc "linux: 9 KB value exits 1" "1" "$rc"
+check "linux: 9 KB refusal names the limit" "^keel-secret: API_KEY is too long for the Secret Service (8191 bytes max; the value was not stored)$" "$out"
+check "linux: 9 KB not reported stored" "" "$(printf '%s' "$out" | grep '^stored')"
+check "linux: 9 KB keeps the old value" "same" "$(rt "$lb" API_KEY "$V1")"
+at8192="SENTINEL$(head -c 8184 /dev/zero | tr '\0' 'm')"
+capin "$at8192" ks "$lb" set API_KEY --stdin
+check_rc "linux: exactly 8192 bytes exits 1" "1" "$rc"
+check "linux: exactly 8192 bytes keeps the old value" "same" "$(rt "$lb" API_KEY "$V1")"
+at8191="SENTINEL$(head -c 8183 /dev/zero | tr '\0' 'm')"
+capin "$at8191" ks "$lb" set API_KEY --stdin
+check_rc "linux: 8191 bytes exits 0" "0" "$rc"
+check "linux: 8191 bytes round trips" "same" "$(rt "$lb" API_KEY "$at8191")"
+capin "$V4" env KEEL_FAKE_STORE_CORRUPT=1 bash -c 'cd "$1" && "$2" set CORRUPT --stdin' _ "$lb" "$ROOT/bin/keel-secret"
+check_rc "linux: a write that reads back different exits 1" "1" "$rc"
+check "linux: a write that reads back different is not reported stored" "" "$(printf '%s' "$out" | grep stored)"
+check "linux: a write that reads back different adds no name" "" "$(grep '^CORRUPT' "$lb/.keel/secrets")"
+# M6: secret-tool takes UTF-8 text only; keel says so instead of a generic failure
+capin $'caf\xe9-SENTINEL-latin1' ks "$lb" set API_KEY --stdin
+check_rc "linux: non-UTF-8 value exits 1" "1" "$rc"
+check "linux: non-UTF-8 refusal says why" "^keel-secret: API_KEY is not valid UTF-8 text, which the Secret Service requires (the value was not stored)$" "$out"
+check "linux: non-UTF-8 keeps the old value" "same" "$(rt "$lb" API_KEY "$at8191")"
+for bad in $'\xf4\x90\x80\x80' $'\xc3' $'\xc3\x28' $'\xed\xa0\x80' $'\xf8\x88\x80\x80\x80' $'\xc0\xaf' $'\xef\xbf'; do
+  capin "SENTINELbad$bad" ks "$lb" set API_KEY --stdin
+  check_rc "linux: invalid UTF-8 $(printf '%s' "$bad" | od -An -tx1 -v | tr -d ' \n') refused" "1" "$rc"
+done
+for good in $'\xc3\xa9' $'\xe2\x82\xac' $'\xf0\x9f\x94\x91' $'\x7f\x01' $'\xef\xbf\xbd'; do
+  capin "SENTINELgood$good" ks "$lb" set API_KEY --stdin
+  check_rc "linux: valid UTF-8 $(printf '%s' "$good" | od -An -tx1 -v | tr -d ' \n') stored" "0" "$rc"
+  check "linux: valid UTF-8 $(printf '%s' "$good" | od -An -tx1 -v | tr -d ' \n') round trips" "same" "$(rt "$lb" API_KEY "SENTINELgood$good")"
+done
+# import stops at a value it can't store and never calls the file deletable
+git init -q "$tmp/i-lbig"; { printf 'OK_FIRST=okokokok1\n'; printf 'BIG_KEY=%s\n' "$big9"; printf 'AFTER=afterafter1\n'; } > "$tmp/lbig.env"
+cap ks "$tmp/i-lbig" import "$tmp/lbig.env"
+check_rc "import linux: 9 KB exit 1" "1" "$rc"
+check "import linux: 9 KB refusal" "BIG_KEY is too long for the Secret Service" "$out"
+check "import linux: 9 KB lists what was stored" "^already stored: OK_FIRST$" "$out"
+check "import linux: 9 KB file never called deletable" "" "$(printf '%s' "$out" | grep -i 'delete')"
+unset big9 at8192 at8191
+# every backend: an import whose write does not read back stops, and the file is never called deletable
+for os in macos linux windows; do
+  export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/istore-vf-$os" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+  git init -q "$tmp/i-vf-$os"; printf 'VF_KEY=vfvfvfvf12\n' > "$tmp/vf.env"
+  case "$os" in macos) fk=KEEL_FAKE_WRITE_FAIL=1 ;; linux) fk=KEEL_FAKE_STORE_CORRUPT=1 ;; windows) fk=KEEL_FAKE_PS_MODE=verify-failed ;; esac
+  cap env "$fk" bash -c 'cd "$1" && "$2" import "$3"' _ "$tmp/i-vf-$os" "$ROOT/bin/keel-secret" "$tmp/vf.env"
+  check_rc "import $os: unverified write exit 1" "1" "$rc"
+  check "import $os: unverified write never calls the file deletable" "" "$(printf '%s' "$out" | grep -i -e 'delete' -e '^imported')"
+done
+unset KEEL_SECRET_POWERSHELL
+
 # windows: size limit and one PowerShell call for get_all
 export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/store-win2"
 BIG="$(printf 'a%.0s' $(seq 2561))"

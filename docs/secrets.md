@@ -160,9 +160,9 @@ On Linux, `doctor` says what is missing. A sandbox that blocks D-Bus shows up as
 |---|---|
 | macOS | About 1.9 KB for ASCII values, about 1.4 KB for non-ASCII, a little less for long names |
 | Windows | 2,560 bytes |
-| Linux | No small limit |
+| Linux | 8,191 bytes, and the value must be valid UTF-8 text |
 
-On macOS the limit comes from the 4095-byte line that `security -i` accepts. A value that is too long is refused before anything is written, and any existing value is kept. A 4096-bit RSA PEM key (about 3.2 KB) doesn't fit on macOS yet. Splitting a value across items is planned.
+On macOS the limit comes from the 4095-byte line that `security -i` accepts. On Linux it comes from `secret-tool`, which reads at most 8,192 bytes and would store a cut-off value without an error, and which stores text, so a value that isn't valid UTF-8 is refused too. Everywhere, a value that doesn't fit is refused before anything is written, any existing value is kept, and every write is read back and compared. `import` says a file can be deleted only when every value in it was stored and read back. A 4096-bit RSA PEM key (about 3.2 KB) doesn't fit on macOS yet. Splitting a value across items is planned.
 
 ## In the sandbox
 
