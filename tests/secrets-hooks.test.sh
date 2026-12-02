@@ -921,5 +921,38 @@ check "crlf jq: paste blocks a key"         'a GitHub token' "$(pcrlf "line one"
 check "crlf jq: paste passes plain text"    ''       "$(pcrlf $'please refactor\nthe parser')"
 check "paste: a key after a lone CR still blocks" 'a GitHub token' "$(paste_hook "see"$'\r'"$k_gh")"
 
+# Follow-up F2: git check-ignore quotes non-ASCII paths unless asked with -z: a gitignored dotenv in a
+# non-ASCII folder is no false block
+gd_cafe="$tmp/guard-café"; mkdir -p "$gd_cafe/sub" "$gd_cafe/naïve"; git -C "$gd_cafe" init -q; printf '.env\n' > "$gd_cafe/.gitignore"
+printf 'K=1\n' > "$gd_cafe/.env"; printf 'K=1\n' > "$gd_cafe/naïve/.env"; printf 'x\n' > "$gd_cafe/sub/a.ts"
+check "guard: Grep content into a non-ASCII repo, gitignored .env passes" '' "$(guard_grepm "$(wpath "$gd_cafe")" '' content '' "$gd_cafe/sub")"
+check "guard: top level of a non-ASCII repo, gitignored .env passes" ''      "$(guard_bash 'rg --hidden KEY "$(git rev-parse --show-toplevel)"' "$gd_cafe/sub")"
+check "guard: rg --hidden into a non-ASCII folder, gitignored .env passes" '' "$(guard_bash 'rg --hidden KEY' "$gd_cafe")"
+check "guard: grep -rn there still reads it"                    '"deny"' "$(guard_bash 'grep -rn KEY "$(git rev-parse --show-toplevel)"' "$gd_cafe/sub")"
+
+# Follow-up F3: each dotenv's ignore status comes from its own repository
+gd_ws="$tmp/guard-ws"; mkdir -p "$gd_ws/repo"; git -C "$gd_ws/repo" init -q; printf '.env\n' > "$gd_ws/repo/.gitignore"; printf 'K=1\n' > "$gd_ws/repo/.env"
+check "guard: non-git workspace, a repo inside it with a gitignored .env" '' "$(GIT_CEILING_DIRECTORIES="$tmp" guard_bash 'rg --hidden KEY' "$gd_ws")"
+check "guard: non-git workspace, Grep content" '' "$(GIT_CEILING_DIRECTORIES="$tmp" guard_grepm '' '' content '' "$gd_ws")"
+gd_ws2="$tmp/guard-ws2"; mkdir -p "$gd_ws2/repo" "$gd_ws2/loose"; git -C "$gd_ws2/repo" init -q; printf '.env\n' > "$gd_ws2/repo/.gitignore"
+printf 'K=1\n' > "$gd_ws2/repo/.env"; printf 'K=1\n' > "$gd_ws2/loose/.env"
+check "guard: non-git workspace, a .env in no repo is read" 'loose/.env' "$(GIT_CEILING_DIRECTORIES="$tmp" guard_bash 'rg --hidden KEY' "$gd_ws2")"
+gd_sa="$tmp/guard-sib-a"; gd_sb="$tmp/guard-sib-b"; mkdir -p "$gd_sa" "$gd_sb"; git -C "$gd_sa" init -q; git -C "$gd_sb" init -q
+printf '.env\n' > "$gd_sb/.gitignore"; printf 'K=1\n' > "$gd_sb/.env"
+check "guard: Grep path into a sibling repo, gitignored .env passes" '' "$(guard_grepm ../guard-sib-b '' content '' "$gd_sa")"
+check "guard: Grep absolute path into a sibling repo passes" ''         "$(guard_grepm "$(wpath "$gd_sb")" '' content '' "$gd_sa")"
+check "guard: rg --hidden into a sibling repo passes"         ''         "$(guard_bash 'rg --hidden KEY ../guard-sib-b' "$gd_sa")"
+printf 'K=1\n' > "$gd_sb/prod.env"
+check "guard: a sibling repo's non-ignored dotenv is read"    '"deny"'   "$(guard_bash 'rg KEY ../guard-sib-b' "$gd_sa")"
+gd_smsrc="$tmp/guard-sm-src"; gd_sup="$tmp/guard-sup"; mkdir -p "$gd_smsrc"; git -C "$gd_smsrc" init -q
+printf '.env\n' > "$gd_smsrc/.gitignore"; git -C "$gd_smsrc" add .gitignore; git -C "$gd_smsrc" -c user.email=t@t -c user.name=t commit -qm init
+git init -q "$gd_sup"; (cd "$gd_sup" && git -c protocol.file.allow=always submodule add -q "$gd_smsrc" sub) >/dev/null 2>&1
+printf 'K=1\n' > "$gd_sup/sub/.env"; printf '.env\n' > "$gd_sup/.gitignore"; printf 'K=1\n' > "$gd_sup/.env"
+[ -f "$gd_sup/.gitmodules" ] || skip_begin "git submodule add failed here"
+check "guard: a submodule's gitignored .env, and the top's, pass" ''     "$(guard_bash 'rg --hidden KEY' "$gd_sup")"
+mkdir -p "$gd_sup/config"; printf 'K=1\n' > "$gd_sup/config/app.env"
+check "guard: a submodule doesn't cut off the other dotenvs"      'config/app.env' "$(guard_bash 'rg --hidden KEY' "$gd_sup")"
+skip_end
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

@@ -395,6 +395,55 @@ sub_root() {  # root → rr
   top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.; return 0; }
   if [ -e "$top$probe" ]; then rr=$top$sfx; else rr=$top; fi
 }
+# Which of these paths does git ignore? Paths come one per line as find printed them (from cwd, or
+# absolute); a folder ends in "/". IGN gets the ignored ones, as given. Paths go to git NUL-separated
+# (-z), so git never quotes a name (non-ASCII ones included). One call asks cwd's repository. When a path
+# lies outside it (a sibling repo, a submodule, a repo inside a folder that isn't one), each path is asked
+# of its own repository instead, one call per repository, and a path in none is not ignored.
+ignored_of() {  # paths → IGN
+  local list=$1 out rc p a d top oi=$IFS tab=$'\t' dcache=$'\n' k j n
+  local -a gtop=() gabs=() gorig=()
+  IGN=
+  while [ "${list%"$nl"}" != "$list" ]; do list=${list%"$nl"}; done   # no empty path for git
+  [ -n "$list" ] || return 0
+  out=$(printf '%s\n' "$list" | tr '\n' '\0' | git -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
+  if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then IGN=$out; return 0; fi
+  IFS=$nl
+  for p in $list; do
+    [ -n "$p" ] || continue
+    case "$p" in /*|?:/*) a=$p ;; *) a=$cwd/$p ;; esac
+    d=${a%/}; d=${d%/*}; [ -n "$d" ] || d=/
+    case "$dcache" in
+      *"$nl$d$tab"*) top=${dcache#*"$nl$d$tab"}; top=${top%%"$nl"*} ;;
+      *) top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || top=; dcache="$dcache$d$tab$top$nl" ;;
+    esac
+    [ -n "$top" ] || continue
+    j=0; n=${#gtop[@]}
+    while [ $j -lt $n ] && [ "${gtop[$j]}" != "$top" ]; do j=$((j+1)); done
+    [ $j -lt $n ] || { gtop[$j]=$top; gabs[$j]=; gorig[$j]=; }
+    gabs[$j]="${gabs[$j]}$a$nl"; gorig[$j]="${gorig[$j]}$p$nl"
+  done
+  j=0
+  while [ $j -lt ${#gtop[@]} ]; do
+    out=$(printf '%s' "${gabs[$j]}" | tr '\n' '\0' | git -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')
+    if [ -n "$out" ]; then
+      set -- ${gorig[$j]}; k=0
+      for a in ${gabs[$j]}; do
+        k=$((k+1))
+        case "$nl$out$nl" in *"$nl$a$nl"*) eval "IGN=\"\$IGN\$nl\${$k}\"" ;; esac
+      done
+    fi
+    j=$((j+1))
+  done
+  IFS=$oi
+}
+# A root rg is given is never ignored itself; is this one ignored where it lives? Asked of the
+# repository that holds it, so a root in a sibling repo or a submodule gets the right answer.
+ignored_root() {  # root → 0 when git ignores it
+  local a
+  case "$1" in /*|?:/*) a=$1 ;; *) a=$cwd/$1 ;; esac
+  git -C "${a%/*}" check-ignore -q -- "${a##*/}" 2>/dev/null
+}
 # A recursive search reads each dotenv file below its roots unless the includes or excludes leave it out.
 # rg also skips hidden files (unless --hidden, -. or -uu) and ignored ones (unless -u, --unrestricted or
 # --no-ignore*), but a glob or a -t type can still read them (see rg_reads), and a root rg is given is
@@ -471,15 +520,15 @@ search_dotenv() {  # tool, deref, search paths...
   IFS=$oi
   shopt -s nocasematch
   [ ${#cands[@]} -eq 0 ] && return 0
-  if [ $ignoff -eq 0 ]; then      # outside a git repo nothing is ignored
+  if [ $ignoff -eq 0 ]; then      # a path in no git repo is not ignored
     iroots=
     for r in "${roots[@]}"; do
-      [ "$r" = . ] || ! git -C "$cwd" check-ignore -q "$r" 2>/dev/null || iroots="$iroots$nl$r"
+      [ "$r" = . ] || ! ignored_root "$r" || iroots="$iroots$nl$r"
     done
-    ign=$(printf '%s\n' "${cands[@]}" | git -C "$cwd" check-ignore --stdin 2>/dev/null)
+    ignored_of "$(printf '%s\n' "${cands[@]}")"; ign=$IGN
     anc=; k=0
     while [ $k -lt ${#cands[@]} ]; do [ "${cforce[$k]}" = 1 ] && anc="$anc${canc[$k]}"; k=$((k+1)); done
-    aign=; [ -n "$anc" ] && aign=$(printf '%s' "$anc" | git -C "$cwd" check-ignore --stdin 2>/dev/null)
+    aign=; [ -n "$anc" ] && { ignored_of "$anc"; aign=$IGN; }
     k=0
     while [ $k -lt ${#cands[@]} ]; do
       f=${cands[$k]}
