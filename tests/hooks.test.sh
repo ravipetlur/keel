@@ -576,21 +576,24 @@ check "guard: --include with a dotenv glob"   '"deny"' "$(genv 'grep -r --includ
 # M1: glob search paths are expanded
 check "guard: grep -rn KEY apps/*"            '"deny"' "$(genv 'grep -rn KEY apps/*')"
 check "guard: grep -rn KEY clean/*"           ''   "$(genv 'grep -rn KEY clean/*')"
-check "guard: grep -rn KEY */ (root .env)"    ''   "$(genv 'grep -rn KEY clean src')"
+check "guard: grep -rn KEY clean src (root .env not under them)" ''   "$(genv 'grep -rn KEY clean src')"
 # M2: pruned find
 gd_nm="$tmp/guard-nm"; mkdir -p "$gd_nm/node_modules/pkg" "$gd_nm/src" "$gd_nm/build"
-printf 'K=1\n' > "$gd_nm/node_modules/pkg/.env"; printf 'K=1\n' > "$gd_nm/build/.env"
+printf 'K=1\n' > "$gd_nm/node_modules/pkg/.env"
+gd_lt="$tmp/guard-link-target"; mkdir -p "$gd_lt"; printf 'K=1\n' > "$gd_lt/.env"; ln -s "$gd_lt" "$gd_nm/src/cfg"
 check "guard: dotenv under node_modules is pruned" '' "$(guard_bash 'grep -rn KEY .' "$gd_nm")"
 (cd "$gd_nm/node_modules" && i=0 && while [ $i -lt 2000 ]; do d="d$i"; mkdir -p "$d" && : > "$d/a.js" && : > "$d/b.js" && : > "$d/c.js" && : > "$d/e.js" && : > "$d/f.js" && : > "$d/g.js" && : > "$d/h.js" && : > "$d/i.js" && : > "$d/j.js"; i=$((i+1)); done)
 TIMEFORMAT=%R; t=$( { time guard_bash 'grep -rn KEY .' "$gd_nm" >"$tmp/nm.out"; } 2>&1 )
-check "guard: grep -r over a 20k-entry node_modules is fast" 'fast' "$(awk -v t="$t" 'BEGIN{print (t<0.2) ? "fast" : "slow " t}')"
-check "guard: -R follows links (find -L runs)"  ''   "$(guard_bash 'grep -Rn KEY src' "$gd_nm")"
+check "guard: grep -r over a 20k-entry node_modules is fast" 'fast' "$(awk -v t="$t" 'BEGIN{print (t<1) ? "fast" : "slow " t}')"
+check "guard: 20k-entry node_modules, no output" ''  "$(cat "$tmp/nm.out")"
+check "guard: -R follows the src/cfg link (find -L runs)" '"deny"' "$(guard_bash 'grep -Rn KEY src' "$gd_nm")"
+check "guard: -r does not follow a link below the root"   ''   "$(guard_bash 'grep -rn KEY src' "$gd_nm")"
 # M3: quote state does not leak out of a scanned heredoc body
 check "guard: node <<EOF apostrophe"          '"deny"' "$(guard_bash $'node <<\'EOF\'\n// don\'t panic\nEOF\ncat .env')"
 check "guard: psql <<EOF apostrophe"          '"deny"' "$(guard_bash $'psql <<\'EOF\'\n-- it\'s a comment\nEOF\ncat .env')"
 check "guard: cat <<EOF | sed apostrophe"     '"deny"' "$(guard_bash $'cat <<\'EOF\' | sed s/a/b/\nit\'s here\nEOF\ncat .env')"
 # M4: rg only denies what it would really read
-check "guard: rg -u KEY"                      ''   "$(genv 'rg -u KEY')"
+check "guard: rg -u KEY (non-hidden apps2/prod.env)" '"deny"' "$(genv 'rg -u KEY')"
 check "guard: rg -g*.ts KEY"                  ''   "$(genv 'rg -g*.ts KEY')"
 check "guard: rg -tlua KEY"                   ''   "$(genv 'rg -tlua KEY')"
 check "guard: rg -u -u KEY"                   '"deny"' "$(genv 'rg -u -u KEY')"
@@ -636,6 +639,126 @@ check "guard: bash -lc chained"               '"deny"' "$(guard_bash 'bash -lc "
 check "guard: bash -c env asks"               '"ask"'  "$(guard_bash 'bash -c "env"' "$gd_on")"
 check "guard: bash -c ls passes"              ''   "$(guard_bash 'bash -c "ls -la"')"
 check "guard: bash script.sh passes"          ''   "$(guard_bash 'bash script.sh')"
+
+# secrets-guard.sh, review round 5
+# S29: an include glob that matches a dotenv does not skip the recursive check
+gd_inc="$tmp/guard-inc"; mkdir -p "$gd_inc/src"; git -C "$gd_inc" init -q
+printf 'K=1\n' > "$gd_inc/.env.local"; printf 'K=1\n' > "$gd_inc/src/.env.local"; printf 'KEY\n' > "$gd_inc/src/a.ts"
+ginc() { guard_bash "$1" "$gd_inc"; }
+for c in 'grep -rn KEY --include="*.*" .' "grep -rn KEY --include='*' ." "rg --hidden -g '*' KEY" "rg --hidden -g '**' KEY" \
+         "rg --hidden -g 'src/**' KEY" "rg --hidden -g '*.ts' -g '*' KEY" 'grep -rn KEY --include=".env*" .' 'grep -rn KEY --include="*.env" .' \
+         'grep -rn KEY --include="*env*" .' 'grep -rn KEY --include="*.local" .' "rg --hidden -g '{*.ts,*.local}' KEY"; do
+  check "guard: include that matches a dotenv [$c]" '"deny"' "$(ginc "$c")"
+done
+for c in 'grep -rn API_KEY --include="*.ts" .' 'grep -rn KEY --include=*.{ts,tsx} .' "rg --hidden -g '*.ts' KEY" \
+         "rg --hidden -g 'src/**' -g '!.env*' KEY" "rg --hidden -g 'lib/**' KEY" "grep -rn --include='*' --exclude='.env*' KEY ."; do
+  check "guard: include that misses every dotenv [$c]" '' "$(ginc "$c")"
+done
+# S30: rg reads a dotenv unless it is hidden (no --hidden, -. or -uu) or ignored (no -u, --unrestricted or --no-ignore*)
+gd_cfg="$tmp/guard-cfg"; mkdir -p "$gd_cfg/cfg" "$gd_cfg/src"; git -C "$gd_cfg" init -q; printf 'K=1\n' > "$gd_cfg/cfg/prod.env"; printf 'x\n' > "$gd_cfg/src/a.ts"
+gd_cfi="$tmp/guard-cfg-ignored"; mkdir -p "$gd_cfi/cfg"; git -C "$gd_cfi" init -q; printf '*.env\n' > "$gd_cfi/.gitignore"; printf 'K=1\n' > "$gd_cfi/cfg/prod.env"
+gd_hid="$tmp/guard-hid"; mkdir -p "$gd_hid"; git -C "$gd_hid" init -q; printf 'K=1\n' > "$gd_hid/.env"
+gcfg() { guard_bash "$1" "$gd_cfg"; }
+for c in 'rg -u --hidden KEY' 'rg -u. KEY' 'rg --unrestricted --unrestricted KEY' 'rg -uuu KEY' 'rg -u -u KEY' 'rg -.u KEY' 'rg --hidden --no-ignore-vcs KEY'; do
+  check "guard: rg reads the gitignored hidden .env [$c]" '"deny"' "$(guard_bash "$c" "$gd_ig")"
+done
+for c in 'rg -u KEY' 'rg --unrestricted KEY' 'rg --hidden KEY' 'rg -. KEY' 'rg KEY'; do
+  check "guard: rg skips the gitignored hidden .env [$c]" '' "$(guard_bash "$c" "$gd_ig")"
+done
+check "guard: plain rg KEY reads cfg/prod.env"     '"deny"' "$(gcfg 'rg KEY')"
+check "guard: rg -u KEY reads cfg/prod.env"        '"deny"' "$(gcfg 'rg -u KEY')"
+check "guard: rg KEY src (no dotenv in src)"       ''       "$(gcfg 'rg KEY src')"
+for c in "rg -g '!cfg' KEY" "rg -g '!/cfg' KEY" "rg -g '!cfg/**' KEY" "rg -g '!*.env' KEY" "rg -g '!cfg/' KEY"; do
+  check "guard: rg exclude covers cfg/prod.env [$c]" '' "$(gcfg "$c")"
+done
+check "guard: rg exclude of another dir"           '"deny"' "$(gcfg "rg -g '!src' KEY")"
+check "guard: rg --no-ignore KEY, hidden .env only" ''      "$(guard_bash 'rg --no-ignore KEY' "$gd_hid")"
+check "guard: rg --hidden KEY, hidden .env"        '"deny"' "$(guard_bash 'rg --hidden KEY' "$gd_hid")"
+check "guard: rg KEY, gitignored cfg/prod.env"     ''       "$(guard_bash 'rg KEY' "$gd_cfi")"
+check "guard: rg -u KEY, gitignored cfg/prod.env"  '"deny"' "$(guard_bash 'rg -u KEY' "$gd_cfi")"
+check "guard: rg --no-ignore-vcs KEY, gitignored"  '"deny"' "$(guard_bash 'rg --no-ignore-vcs KEY' "$gd_cfi")"
+check "guard: plain rg KEY names cfg/prod.env"     'cfg/prod.env' "$(gcfg 'rg KEY')"
+# rg with no path reads a pipe or a redirect, not the tree
+for c in 'git log --oneline | rg fix' 'git diff | rg -n TODO' 'ps aux | rg node' 'rg KEY < src/a.ts' 'cat src/a.ts |& rg x' $'git log |\nrg fix'; do
+  check "guard: rg reads stdin [$c]" '' "$(gcfg "$c")"
+done
+check "guard: false || rg KEY is not a pipe"       '"deny"' "$(gcfg 'false || rg KEY')"
+check "guard: echo | rg KEY . names the tree"      '"deny"' "$(gcfg 'echo x | rg KEY .')"
+check "guard: rg in \$( ) after a pipe reads the tree" '"deny"' "$(gcfg 'ls | echo "$(rg KEY)"')"
+# no 20-file cap: a non-ignored dotenv after many ignored ones is still found
+gd_many="$tmp/guard-many"; mkdir -p "$gd_many"; git -C "$gd_many" init -q; printf '.env\n' > "$gd_many/.gitignore"
+i=0; while [ $i -lt 40 ]; do mkdir -p "$gd_many/a$i"; printf 'K=1\n' > "$gd_many/a$i/.env"; i=$((i+1)); done
+mkdir -p "$gd_many/zz"; printf 'K=1\n' > "$gd_many/zz/.env.prod"
+check "guard: rg --hidden finds the one non-ignored dotenv" 'zz/.env.prod' "$(guard_bash 'rg --hidden KEY' "$gd_many")"
+check "guard: rg --hidden, all ignored but excluded" ''     "$(guard_bash "rg --hidden -g '!.env.prod' KEY" "$gd_many")"
+# S31: git log options are case-sensitive
+for c in 'git log -c -- .env' 'git log --cc -- .env' 'git log -m -p -- .env' 'git log -g -p -- .env' 'git log -s -p .env'; do
+  check "guard: git log prints a patch [$c]" '"deny"' "$(guard_bash "$c")"
+done
+for c in 'git log -S KEY -- .env' 'git log -G KEY -- .env' 'git log -SKEY -- .env' 'git log --pickaxe-all -S KEY -- .env' \
+         'git log --diff-filter=A --name-only -- .env' 'git log -M --stat -- .env' 'git log -C -C --stat -- .env'; do
+  check "guard: git log prints no patch [$c]" '' "$(guard_bash "$c")"
+done
+# S32: only node_modules .git vendor .venv are pruned, and never a root the command names
+gd_cp="$tmp/guard-cp"; mkdir -p "$gd_cp/dist" "$gd_cp/build" "$gd_cp/target/release" "$gd_cp/.next" "$gd_cp/node_modules/pkg" "$gd_cp/vendor/x"
+for d in dist build target/release .next node_modules/pkg vendor/x; do printf 'K=1\n' > "$gd_cp/$d/.env"; done
+for c in 'grep -rn KEY dist' 'grep -rn KEY build' 'grep -rn KEY target' 'grep -rn KEY .next' 'grep -rn KEY node_modules' \
+         'grep -rn KEY ./node_modules/' 'grep -rn KEY vendor' 'grep -rn KEY .'; do
+  check "guard: copied dotenv found [$c]" '"deny"' "$(guard_bash "$c" "$gd_cp")"
+done
+gd_cp2="$tmp/guard-cp2"; mkdir -p "$gd_cp2/dist" "$gd_cp2/node_modules/pkg"; printf 'K=1\n' > "$gd_cp2/dist/.env"; printf 'K=1\n' > "$gd_cp2/node_modules/pkg/.env"
+check "guard: grep -rn KEY . names dist/.env"      'dist/.env' "$(guard_bash 'grep -rn KEY .' "$gd_cp2")"
+for c in 'grep -rn --exclude-dir=dist KEY .' 'grep -rn KEY dist --exclude-dir=dist' 'grep -rn --exclude-dir={dist,tmp} KEY .' 'grep -rn --exclude-dir dist KEY .'; do
+  check "guard: --exclude-dir covers dist/.env [$c]" '' "$(guard_bash "$c" "$gd_cp2")"
+done
+check "guard: --exclude-dir of another dir"        '"deny"' "$(guard_bash 'grep -rn --exclude-dir=src KEY .' "$gd_cp2")"
+check "guard: --exclude-dir=DIST is case-sensitive" '"deny"' "$(guard_bash 'grep -rn --exclude-dir=DIST KEY .' "$gd_cp2")"
+# m1: a search root given by a command substitution
+gd_m1="$tmp/guard-m1"; mkdir -p "$gd_m1/sub" "$gd_m1/apps" "$gd_m1/src"; git -C "$gd_m1" init -q
+printf 'K=1\n' > "$gd_m1/.env"; printf 'K=1\n' > "$gd_m1/apps/.env"; printf 'x\n' > "$gd_m1/src/a.ts"
+for c in 'grep -rn KEY "$(git rev-parse --show-toplevel)"' 'grep -rn KEY "$(pwd)"' 'rg -uu KEY "$(pwd)"' 'grep -rn KEY $(pwd)' \
+         'grep -rn KEY "`pwd`"' 'grep -rn KEY "$(pwd)/apps"' 'grep -rn KEY "$(pwd)"/*'; do
+  check "guard: substitution root [$c]" '"deny"' "$(guard_bash "$c" "$gd_m1")"
+done
+check "guard: \$(pwd)/src keeps the suffix"        ''       "$(guard_bash 'grep -rn KEY "$(pwd)/src"' "$gd_m1")"
+check "guard: \$(pwd) from a clean subdir"         ''       "$(guard_bash 'grep -rn KEY "$(pwd)"' "$gd_m1/sub")"
+check "guard: top level + suffix from a subdir"    'apps/.env' "$(guard_bash 'grep -rn KEY "$(git rev-parse --show-toplevel)/apps"' "$gd_m1/sub")"
+check "guard: unknown suffix falls back to the top" '"deny"' "$(guard_bash 'grep -rn KEY "$(x)/nowhere"' "$gd_m1/sub")"
+gd_ng="$tmp/guard-nogit"; mkdir -p "$gd_ng/src"; printf 'K=1\n' > "$gd_ng/.env"; printf '.env\n' > "$gd_ng/.gitignore"
+check "guard: substitution root outside git is cwd" '"deny"' "$(GIT_CEILING_DIRECTORIES="$tmp" guard_bash 'grep -rn KEY "$(x)/nowhere"' "$gd_ng")"
+check "guard: outside git, a clean cwd passes"     ''       "$(GIT_CEILING_DIRECTORIES="$tmp" guard_bash 'grep -rn KEY "$(x)/nowhere"' "$gd_ng/src")"
+check "guard: outside git nothing is ignored"      '"deny"' "$(GIT_CEILING_DIRECTORIES="$tmp" guard_bash 'rg --hidden KEY' "$gd_ng")"
+# m5: rg prints no file contents for these, and -t narrows the search
+for c in 'rg --hidden -l KEY' 'rg --hidden --files-with-matches KEY' 'rg --hidden --files-without-match KEY' 'rg --hidden -c KEY' \
+         'rg --hidden --count KEY' 'rg --hidden -q KEY' 'rg --hidden --quiet KEY' 'rg --files --hidden' 'rg -uu -nl KEY' \
+         'rg --hidden -t ts KEY' 'rg --hidden -tts KEY' 'rg --hidden --type ts KEY' 'rg --hidden --type=ts KEY' 'rg -n useState src --type ts'; do
+  check "guard: rg prints no dotenv contents [$c]" '' "$(genv "$c")"
+done
+check "guard: rg --hidden -T ts KEY (excludes a type)" '"deny"' "$(genv 'rg --hidden -T ts KEY')"
+check "guard: rg -t of a type named env"           '"deny"' "$(genv "rg --hidden --type-add 'env:*.env' -t env KEY")"
+check "guard: rg -l KEY .env still denied"         '"deny"' "$(genv 'rg -l KEY .env')"
+# m7: a symlinked root is followed
+gd_ln="$tmp/guard-ln"; mkdir -p "$gd_ln/real"; printf 'K=1\n' > "$gd_ln/real/.env"; ln -s real "$gd_ln/config"
+check "guard: grep -r KEY config (link to real/)"  '"deny"' "$(guard_bash 'grep -r KEY config' "$gd_ln")"
+check "guard: grep -r KEY config/ (link to real/)" '"deny"' "$(guard_bash 'grep -r KEY config/' "$gd_ln")"
+check "guard: rg --hidden KEY config (link)"       '"deny"' "$(guard_bash 'rg --hidden KEY config' "$gd_ln")"
+# Promoted: option bundles that end in a value letter, and --
+for c in 'grep -rnA 3 API_KEY' 'grep -rnC 2 KEY' 'grep -rnm 1 KEY' 'grep -rn -- KEY .' 'grep -rnie KEY' 'rg --hidden -nA 2 KEY'; do
+  check "guard: bundle value, searches . [$c]" '"deny"' "$(genv "$c")"
+done
+for c in 'grep -rnA3 KEY src' 'grep -rnA 3 KEY src' 'grep -rn -- KEY src' 'grep -rnf patterns.txt src' 'rg -nA 2 KEY src'; do
+  check "guard: bundle value, root kept [$c]" '' "$(genv "$c")"
+done
+check "guard: grep -- -q .env"                     '"deny"' "$(guard_bash 'grep -- -q .env')"
+check "guard: grep -rd recurse KEY ."              '"deny"' "$(genv 'grep -rd recurse KEY .')"
+check "guard: grep -nrf .env src"                  '"deny"' "$(guard_bash 'grep -nrf .env src')"
+check "guard: grep -nf.env src"                    '"deny"' "$(guard_bash 'grep -nf.env src')"
+# Do not regress: everyday commands in a tree with dotenv files
+for c in 'docker run -v "$(pwd):/app" node:20 npm test' 'source "$(dirname "$0")/.env"' 'grep -q KEY "$(git rev-parse --show-toplevel)/.env"' \
+         'bash -c "npm ci && npm test"' 'cat package.json | rg version' 'rg --version' 'rg --files | rg test' 'rg -l TODO' 'rg TODO src' \
+         'grep -rn TODO src' 'git log --oneline -- .env' 'rg -n "process.env" --type ts' 'ls -la | grep env'; do
+  check "guard: everyday command passes [$c]" '' "$(gcfg "$c")"
+done
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

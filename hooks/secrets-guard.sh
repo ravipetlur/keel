@@ -109,10 +109,12 @@ has_manifest() {
 readers=" cat tac head tail less more sed awk gawk mawk grep egrep fgrep rg ag ack bat batcat nl cut sort uniq tr od xxd hexdump strings base64 paste column fold diff comm join pr rev fmt expand "
 wrappers=" sudo command builtin exec time nohup nice xargs "
 skipwords=" { } ! then do else if elif while until "
-mk=$'\017'
+mk=$'\017'                   # segment from a heredoc body given to a non-shell interpreter
+pm=$'\021'                   # segment whose stdin is a pipe
+sb=$'\020'                   # stands for a command substitution inside a word
 
 
-globs=(); excl=()
+globs=(); excl=(); excld=(); incl=()
 # A path argument that aims at a dotenv file. Literal checks happen now; globs are queued.
 check_one() {
   local a=$1
@@ -167,14 +169,61 @@ exists_dotenv() {
 deny_search() {
   decide deny "[keel secrets] This search would read $1, which holds secret values. Exclude dotenv files: grep --exclude='.env*' --exclude='*.env' --exclude='.envrc' (or rg -g '!.env*' -g '!*.env'), or run commands with: keel-secret run -- <cmd>"
 }
-# A recursive search walks into dotenv files unless an exclusion covers each one.
-# mode 1: any dotenv file; mode 2 (rg --hidden): only files git does not ignore.
-search_dotenv() {  # mode, deref, search paths...
-  local mode=$1 deref=$2 p f r b x covered oi=$IFS found keep=20 n
-  local roots=() findopt=""
+# Does an include or exclude glob match a file the search found? Case-sensitive, {a,b} lists expand.
+#   inc/exc, grep: the base name. inc, rg: the base name for a glob without a slash, else the path.
+#   exc, rg: the same, tried on the file and on each directory above it (an excluded directory
+#   excludes what is under it). dir (grep --exclude-dir): any directory the path runs through.
+glob_cover() {  # tool, glob, base name, path, mode (inc, exc or dir)
+  local g=$2 pre rest items post cand p c
+  case "$g" in
+    *\{*,*\}*)
+      pre=${g%%\{*}; rest=${g#*\{}; items=${rest%%\}*}; post=${rest#*\}}
+      local IFS=,; local cands=($items)
+      for cand in ${cands[@]+"${cands[@]}"}; do glob_cover "$1" "$pre$cand$post" "$3" "$4" "$5" && return 0; done
+      return 1 ;;
+  esac
+  if [ "$5" = dir ]; then
+    p=${4%/*}; [ "$p" = "$4" ] && return 1
+    local IFS=/
+    for c in $p; do case "$c" in $g) return 0 ;; esac; done
+    return 1
+  fi
+  if [ "$1" = rg ]; then
+    p=$4; g=${g%/}
+    while :; do
+      case "$g" in
+        */*) case "$p" in ${g#/}) return 0 ;; esac
+             case "$g" in '**/'*) case "${p##*/}" in ${g#'**/'}) return 0 ;; esac ;; esac ;;
+        *) case "${p##*/}" in $g) return 0 ;; esac ;;
+      esac
+      [ "$5" = exc ] || return 1
+      case "$p" in */*) p=${p%/*} ;; *) return 1 ;; esac
+    done
+  fi
+  case "$3" in $g) return 0 ;; esac
+  return 1
+}
+# A search root that starts with a command substitution ("$(pwd)", "$(git rev-parse --show-toplevel)/src"):
+# cwd plus the rest of the word; else the git top level plus the rest; else the top level (cwd outside git).
+sub_root() {  # root → rr
+  local sfx=${1#"$sb"} probe top
+  probe=$sfx
+  case "$probe" in *[\*\?\[]*) probe=${probe%%[\*\?\[]*}; probe=${probe%/*} ;; esac
+  rr=.$sfx
+  [ -e "$cwd/.$probe" ] && return 0
+  top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.; return 0; }
+  if [ -e "$top$probe" ]; then rr=$top$sfx; else rr=$top; fi
+}
+# A recursive search reads each dotenv file below its roots unless the includes or excludes leave it out.
+# rg also skips hidden files (unless --hidden, -. or -uu) and ignored ones (unless -u, --unrestricted or --no-ignore*).
+# One bounded find: depth 4, node_modules .git vendor .venv pruned below the roots, never a root itself.
+search_dotenv() {  # tool, deref, search paths...
+  local t=$1 deref=$2 p f r b rel x covered oi=$IFS found keep=1 ignoff=1 ign k n fo=-H
+  local roots=() cands=() hidp=()
   shift 2
   [ $# -eq 0 ] && set -- .
   for p in "$@"; do
+    case "$p" in "$sb"*) sub_root "$p"; p=$rr ;; esac
     case "$p" in
       *[\*\?\[]*)
         while IFS= read -r f; do
@@ -188,95 +237,156 @@ search_dotenv() {  # mode, deref, search paths...
     esac
   done
   [ ${#roots[@]} -eq 0 ] && return 0
-  [ $deref -eq 1 ] && findopt=-L
-  [ $mode -eq 1 ] && [ ${#excl[@]} -eq 0 ] && keep=1
-  found=$( cd -- "$cwd" 2>/dev/null && find $findopt "${roots[@]}" -maxdepth 4 \
-    \( -type d \( -name node_modules -o -name .git -o -name vendor -o -name target -o -name .venv -o -name dist -o -name build -o -name .next \) -prune \) -o \
+  k=0
+  while [ $k -lt ${#roots[@]} ]; do
+    r=${roots[$k]}
+    while [ "$r" != / ] && [ "${r%/}" != "$r" ]; do r=${r%/}; done
+    roots[$k]=$r; k=$((k+1))
+  done
+  if [ "$t" = rg ]; then
+    [ $hid -eq 1 ] || [ $ucount -ge 2 ] || hidp=(-o -name '.*')
+    [ $ucount -ge 1 ] || [ $noign -eq 1 ] || ignoff=0
+  fi
+  # Stop at the first hit only when every dotenv found is read for sure.
+  { [ ${#incl[@]} -gt 0 ] || [ ${#excl[@]} -gt 0 ] || [ ${#excld[@]} -gt 0 ] || [ $ignoff -eq 0 ]; } && keep=100000
+  [ $deref -eq 1 ] && fo=-L
+  found=$( cd -- "$cwd" 2>/dev/null && find $fo "${roots[@]}" -mindepth 1 -maxdepth 4 \
+    \( \( -type d \( -name node_modules -o -name .git -o -name vendor -o -name .venv \) \) ${hidp[@]+"${hidp[@]}"} \) -prune -o \
     \( -type f \( -iname .env -o -iname '.env.*' -o -iname '*.env' -o -iname .envrc -o -iname '.envrc.*' \) \
        ! -iname '*.example' ! -iname '*.sample' ! -iname '*.template' ! -iname '*.dist' ! -iname '*.defaults' -print \) 2>/dev/null | head -$keep )
   [ -z "$found" ] && return 0
+  shopt -u nocasematch
   IFS=$nl
   for f in $found; do
-    if [ $mode -eq 2 ] && git -C "$cwd" check-ignore -q -- "$f" 2>/dev/null; then continue; fi
-    b=${f##*/}; covered=0
-    shopt -u nocasematch           # --exclude patterns are case-sensitive
-    for x in ${excl[@]+"${excl[@]}"}; do case "$b" in $x) covered=1 ;; esac; done
-    shopt -s nocasematch
-    [ $covered -eq 0 ] && { IFS=$oi; deny_search "$f"; }
+    b=${f##*/}; rel=${f#./}; covered=0
+    if [ ${#incl[@]} -gt 0 ]; then
+      covered=1
+      for x in "${incl[@]}"; do glob_cover "$t" "$x" "$b" "$rel" inc && { covered=0; break; }; done
+    fi
+    if [ $covered -eq 0 ]; then
+      for x in ${excl[@]+"${excl[@]}"}; do glob_cover "$t" "$x" "$b" "$rel" exc && { covered=1; break; }; done
+    fi
+    if [ $covered -eq 0 ]; then
+      for x in ${excld[@]+"${excld[@]}"}; do glob_cover "$t" "$x" "$b" "$rel" dir && { covered=1; break; }; done
+    fi
+    [ $covered -eq 0 ] && cands+=("$f")
   done
   IFS=$oi
+  shopt -s nocasematch
+  [ ${#cands[@]} -eq 0 ] && return 0
+  if [ $ignoff -eq 0 ]; then      # one check-ignore call; outside a git repo nothing is ignored
+    ign=$(printf '%s\n' "${cands[@]}" | git -C "$cwd" check-ignore --stdin 2>/dev/null)
+    for f in "${cands[@]}"; do
+      case "$nl$ign$nl" in *"$nl$f$nl"*) ;; *) deny_search "$f" ;; esac
+    done
+    return 0
+  fi
+  deny_search "${cands[0]}"
 }
-# Values of search options: globs that include files, and exclusions.
-vcheck() {  # option, value
+# Values of search options: include and exclude globs, -d recurse, and rg's -t types.
+vcheck() {  # option (compared case-sensitively: -T is not -t), value
+  local o
+  shopt -u nocasematch
   case "$1" in
-    -g|--glob|--iglob|--include)
-      case "$2" in '!'*) excl+=("${2#!}") ;; *) grep_glob_hit "$2" && deny_glob "$2"; inc=1 ;; esac ;;
-    --exclude) excl+=("$2") ;;
-    -d|--directories) [ "$gf" = grep ] && [ "$2" = recurse ] && [ $rec -eq 0 ] && rec=1 ;;
+    -g|--glob|--iglob|--include) o=inc ;;
+    --exclude) o=exc ;;
+    --exclude-dir) o=exd ;;
+    -d|--directories) o=dir ;;
+    -t|--type) o=type ;;
+    *) o="" ;;
   esac
+  shopt -s nocasematch
+  case "$o" in
+    inc) case "$2" in '!'*) excl+=("${2#!}") ;; *) grep_glob_hit "$2" && deny_glob "$2"; incl+=("$2") ;; esac ;;
+    exc) excl+=("$2") ;;
+    exd) [ "$gf" = grep ] && excld+=("$2") ;;
+    dir) [ "$gf" = grep ] && [ "$2" = recurse ] && rec=1 ;;
+    type) [ "$gf" = rg ] && case "$2" in *env*) tenv=1 ;; *) tnarrow=1 ;; esac ;;
+  esac
+  return 0
 }
 
 # Option arity of the search tools (case-sensitive: -E is not -e). Sets kind:
-#   pat_next (value is the pattern), pat, file_next / file_att (value is a pattern file),
-#   val (value follows), opt, arg; and uncertain=1 for an option this table does not know.
-known_long=" recursive dereference-recursive hidden no-ignore no-ignore-vcs no-ignore-dot no-ignore-parent no-ignore-global line-number ignore-case no-messages with-filename no-filename word-regexp line-regexp invert-match fixed-strings extended-regexp perl-regexp basic-regexp only-matching null null-data text binary binary-files color colour no-color smart-case case-sensitive count files-with-matches files-without-match quiet silent include exclude exclude-dir exclude-from glob iglob type type-not files heading no-heading column json stats follow max-count context after-context before-context unrestricted pcre2 multiline vimgrep sort sortr no-line-number trim label initial-tab byte-offset no-config debug trace line-buffered mmap no-mmap invert files-with-matches "
+#   dashdash (--: every later word is an operand), pat_next (the next word is the pattern), pat,
+#   file_next / file_att (a pattern file, kval holds an attached name), val (the next word is the value
+#   of option vopt), opt (kopt/kval hold an attached value, if any), arg;
+#   and uncertain=1 for an option this table does not know.
+# A short-option bundle runs up to its first letter that takes a value: the rest of the word is that
+# value, or the next word when the letter ends the bundle (-rnA 3, -rnA3).
+known_long=" recursive dereference-recursive hidden no-ignore no-ignore-vcs no-ignore-dot no-ignore-parent no-ignore-global line-number ignore-case no-messages with-filename no-filename word-regexp line-regexp invert-match fixed-strings extended-regexp perl-regexp basic-regexp only-matching null null-data text binary binary-files color colour no-color smart-case case-sensitive count files-with-matches files-without-match quiet silent include exclude exclude-dir exclude-from glob iglob type type-not files heading no-heading column json stats follow max-count context after-context before-context unrestricted pcre2 multiline vimgrep sort sortr no-line-number trim label initial-tab byte-offset no-config debug trace line-buffered mmap no-mmap invert files-with-matches directories "
 opt_kind() {  # tool, argument
+  local s ch k rest vl sl
   shopt -u nocasematch
-  kind=opt
+  kind=opt; kopt=""; kval=""; vopt=$2
   case "$2" in
-    -e|--regexp) kind=pat_next ;;
-    -e?*|--regexp=*) kind=pat ;;
-    -*) case "$1" in
-          grep) case "$2" in
-                  -f|--file) kind=file_next ;;
-                  --file=*|-f?*) kind=file_att ;;
-                  -A|-B|-C|-m|-d|-D|--include|--exclude|--exclude-dir|--exclude-from|--label|--max-count|--after-context|--before-context|--binary-files|--directories|--devices|--context) kind=val ;;
-                esac ;;
-          rg)   case "$2" in
-                  -f|--file) kind=file_next ;;
-                  --file=*|-f?*) kind=file_att ;;
-                  -A|-B|-C|-m|-g|-t|-T|-M|-j|-E|-r|-d|--iglob|--glob|--type|--type-not|--type-add|--type-clear|--max-count|--max-columns|--max-filesize|--max-depth|--maxdepth|--threads|--encoding|--replace|--context|--after-context|--before-context|--pre|--pre-glob|--sort|--sortr|--ignore-file|--path-separator|--engine|--colors|--color|--context-separator|--field-context-separator|--field-match-separator|--regex-size-limit|--dfa-size-limit|--hostname-bin|--hyperlink-format) kind=val ;;
-                esac ;;
-          ag)   case "$2" in
-                  -A|-B|-C|-G|-g|-m|-p|-W|--ignore|--ignore-dir|--depth|--file-search-regex|--pager|--workers|--after|--before|--context|--max-count|--path-to-ignore|--width|--parallel) kind=val ;;
-                esac ;;
-          ack)  case "$2" in
-                  -A|-B|-C|-m|-g|--max-count|--after-context|--before-context|--context|--pager|--output) kind=val ;;
-                esac ;;
+    --) kind=dashdash ;;
+    --regexp) kind=pat_next ;;
+    --regexp=*) kind=pat ;;
+    --file|--file=*)
+      case "$1" in grep|rg) case "$2" in --file) kind=file_next ;; *) kind=file_att; kval=${2#--file=} ;; esac ;; esac ;;
+    --*=*) kopt=${2%%=*}; kval=${2#*=} ;;
+    --*)
+      case "$1" in
+        grep) case "$2" in
+                --include|--exclude|--exclude-dir|--exclude-from|--label|--max-count|--after-context|--before-context|--binary-files|--directories|--devices|--context) kind=val ;;
+              esac ;;
+        rg)   case "$2" in
+                --iglob|--glob|--type|--type-not|--type-add|--type-clear|--max-count|--max-columns|--max-filesize|--max-depth|--maxdepth|--threads|--encoding|--replace|--context|--after-context|--before-context|--pre|--pre-glob|--sort|--sortr|--ignore-file|--path-separator|--engine|--colors|--color|--context-separator|--field-context-separator|--field-match-separator|--regex-size-limit|--dfa-size-limit|--hostname-bin|--hyperlink-format) kind=val ;;
+              esac ;;
+        ag)   case "$2" in
+                --ignore|--ignore-dir|--depth|--file-search-regex|--pager|--workers|--after|--before|--context|--max-count|--path-to-ignore|--width|--parallel) kind=val ;;
+              esac ;;
+        ack)  case "$2" in
+                --max-count|--after-context|--before-context|--context|--pager|--output) kind=val ;;
+              esac ;;
+      esac ;;
+    -?*)
+      case "$1" in    # vl: letters that take a value; sl: every letter the tool knows
+        grep) vl=efABCmdD;       sl=AaBbCcdDEeFfGHhIiJLlmnoPqRrsTUuVvwxyZz ;;
+        rg)   vl=efABCmgtTMjErd; sl=AaBbCcdEeFfgHhIijLlMmNnoPpqrSsTtUuVvwxz. ;;
+        ag)   vl=eABCGgmpW;      sl=ABCaDfFGgHhiLlmnoQqrSstUuvVWwz ;;
+        *)    vl=eABCmg;         sl=ABCcfFgHhiIjklLmnNoOqrRsStTvVwxz ;;
+      esac
+      s=${2#-}; k=0
+      while [ $k -lt ${#s} ]; do
+        ch=${s:$k:1}
+        case "$vl" in
+          *"$ch"*)
+            rest=${s:$((k+1))}
+            if [ -z "$rest" ]; then
+              case "$ch" in e) kind=pat_next ;; f) kind=file_next ;; *) kind=val; vopt=-$ch ;; esac
+            else
+              case "$ch" in e) kind=pat ;; f) kind=file_att; kval=$rest ;; *) kopt=-$ch; kval=$rest ;; esac
+            fi
+            break ;;
         esac
-        if [ "$kind" = opt ]; then
-          case "$2" in
-            --) ;;
-            --*) n=${2#--}; n=${n%%=*}; case "$known_long" in *" $n "*) ;; *) uncertain=1 ;; esac ;;
-            *) case "$1" in
-                 grep) set_letters='AaBbCcdDEeFfGHhIiJLlmnoPqRrsTUuVvwxyZz' ;;
-                 rg)   set_letters='AaBbCcdEeFfgHhIijLlMmNnoPpqrSsTtUuVvwxz.' ;;
-                 ag)   set_letters='ABCaDfFGgHhiLlmnoQqrSstUuvVWwz' ;;
-                 *)    set_letters='ABCcfFgHhiIjklLmnNoOqrRsStTvVwxz' ;;
-               esac
-               case "${2#-}" in *[!${set_letters}0-9]*) uncertain=1 ;; esac ;;
-          esac
-        fi ;;
+        case "$ch" in [0-9]) ;; *) case "$sl" in *"$ch"*) ;; *) uncertain=1 ;; esac ;; esac
+        k=$((k+1))
+      done ;;
+    -) ;;
     *) kind=arg ;;
   esac
+  if [ "$kind" = opt ]; then
+    case "$2" in --?*) s=${2#--}; s=${s%%=*}; case "$known_long" in *" $s "*) ;; *) uncertain=1 ;; esac ;; esac
+  fi
   shopt -s nocasematch
 }
-# Scan a short-option bundle (case-sensitive) up to the first letter that takes a value.
+# Flags in a short-option bundle (case-sensitive), up to the first letter that takes a value.
 bundle_scan() {  # tool, bundle
-  local s=${2#-} t=$1 ch k=0 rest
+  local s=${2#-} t=$1 ch k=0
   shopt -u nocasematch
   while [ $k -lt ${#s} ]; do
     ch=${s:$k:1}
     case "$t" in
       grep) case "$ch" in
-              r) [ $rec -eq 0 ] && rec=1 ;;
+              r) rec=1 ;;
               R) rec=1; deref=1 ;;
-              e|f|A|B|C|m|D) break ;;
-              d) rest=${s:$((k+1))}; [ "$rest" = recurse ] && [ $rec -eq 0 ] && rec=1; break ;;
+              e|f|A|B|C|m|d|D) break ;;
             esac ;;
       rg)   case "$ch" in
               u) ucount=$((ucount+1)) ;;
-              .) [ $rec -eq 0 ] && rec=2 ;;
+              .) hid=1 ;;
+              l|c|q) rquiet=1 ;;
               A|B|C|m|g|t|T|M|j|E|r|d|e|f) break ;;
             esac ;;
     esac
@@ -284,30 +394,28 @@ bundle_scan() {  # tool, bundle
   done
   shopt -s nocasematch
 }
-# Recursion flags and include/exclude values attached with =.
+# Flags that decide what a search reads: recursion, rg's hidden and ignore rules, rg output without contents.
 optcheck() {  # option
   shopt -u nocasematch
   case "$gf" in
     grep) case "$1" in
-            --recursive) [ $rec -eq 0 ] && rec=1 ;;
+            --recursive) rec=1 ;;
             --dereference-recursive) rec=1; deref=1 ;;
-            --directories=recurse) [ $rec -eq 0 ] && rec=1 ;;
             --*) ;;
             -*) bundle_scan grep "$1" ;;
           esac ;;
     rg)   case "$1" in
-            --no-ignore*) rec=1 ;;
-            --hidden) [ $rec -eq 0 ] && rec=2 ;;
+            --no-ignore*) noign=1 ;;
+            --hidden) hid=1 ;;
+            --unrestricted) ucount=$((ucount+1)) ;;
+            --quiet|--files-with-matches|--files-without-match|--count|--files) rquiet=1 ;;
             --*) ;;
             -*) bundle_scan rg "$1" ;;
           esac ;;
   esac
   shopt -s nocasematch
-  case "$1" in
-    --include=*|--glob=*|--iglob=*|--exclude=*) vcheck "${1%%=*}" "${1#*=}" ;;
-  esac
 }
-# -q -l -L -c and their long forms print no file contents; single-dash bundles only, values ignored.
+# -q -l -L -c and their long forms print no file contents; single-dash bundles only, values skipped.
 grep_is_quiet() {
   local x skip=0 ch k s
   shopt -u nocasematch
@@ -317,11 +425,13 @@ grep_is_quiet() {
       --) break ;;
       --quiet|--silent|--files-with-matches|--files-without-match|--count) quiet=1 ;;
       --*) ;;
-      -e|-f|-A|-B|-C|-m|-d|-D) skip=1 ;;
       -?*) s=${x#-}; k=0
            while [ $k -lt ${#s} ]; do
              ch=${s:$k:1}
-             case "$ch" in q|l|L|c) quiet=1 ;; e|f|A|B|C|m|d|D) break ;; esac
+             case "$ch" in
+               q|l|L|c) quiet=1 ;;
+               e|f|A|B|C|m|d|D) [ $((k+1)) -eq ${#s} ] && skip=1; break ;;
+             esac
              k=$((k+1))
            done ;;
     esac
@@ -333,12 +443,16 @@ has_sub() { local x; for x in ${args[@]+"${args[@]}"}; do [ "$x" = "$1" ] && ret
 envask() { [ "$nodump" -eq 1 ] || ask_env=1; }
 
 # git log prints no file contents with these options; anything else may print a patch.
+# Case-sensitive: -c, -g and -s are not -C, -G and -S.
 git_log_safe() {
+  local r=1
+  shopt -u nocasematch
   case "$1" in
-    --oneline|--stat|--shortstat|--numstat|--name-only|--name-status|--format*|--pretty*|--all|--full-history|--follow|-n*|--max-count*|--since*|--until*|--after*|--before*|--author*|--committer*|--grep*|--graph|--decorate*|--date*|--abbrev*|--no-merges|--merges|--reverse|--first-parent|--simplify-by-decoration|--no-pager|--|-S*|-G*|--pickaxe-all|--diff-filter=*|-M*|-C*) return 0 ;;
-    -[0-9]*) return 0 ;;
+    --oneline|--stat|--shortstat|--numstat|--name-only|--name-status|--format*|--pretty*|--all|--full-history|--follow|-n*|--max-count*|--since*|--until*|--after*|--before*|--author*|--committer*|--grep*|--graph|--decorate*|--date*|--abbrev*|--no-merges|--merges|--reverse|--first-parent|--simplify-by-decoration|--no-pager|--|-S*|-G*|--pickaxe-all|--diff-filter=*|-M*|-C*) r=0 ;;
+    -[0-9]*) r=0 ;;
   esac
-  return 1
+  shopt -s nocasematch
+  return $r
 }
 
 
@@ -368,11 +482,12 @@ BEGIN {
 }
 function ph(x) { return (x in PH) ? PH[x] : x }
 function out(s) { cur = cur s }
-function flush() { if (cur != "") print (nd_active ? "\017" : "") cur; cur = "" }
+# A segment whose stdin is a pipe starts with \021 (after \017 for a non-shell heredoc body).
+function flush() { if (cur != "") { print (nd_active ? "\017" : "") (pin ? "\021" : "") cur; pin = 0 }; cur = "" }
 function push(c) { sp++; stk[sp] = c; pc[sp] = 0; psub[sp] = 0 }
 # A substitution keeps the outer word: a placeholder stands for it and the outer segment resumes after it.
-function open_sub(t,    saved) { saved = cur "\020"; push(t); psub[sp] = 1; pcur[sp] = saved; cur = "" }
-function close_sub() { flush(); if (psub[sp]) cur = pcur[sp]; psub[sp] = 0; sp-- }
+function open_sub(t,    saved) { saved = cur "\020"; push(t); psub[sp] = 1; pcur[sp] = saved; ppin[sp] = pin; pin = 0; cur = "" }
+function close_sub() { flush(); if (psub[sp]) { cur = pcur[sp]; pin = ppin[sp] }; psub[sp] = 0; sp-- }
 function cmd_word(seg,    n, w, j, x) {
   gsub("[\"" q "]", "", seg)
   n = split(seg, w, /[ \t]+/)
@@ -409,9 +524,9 @@ END {
   for (ln = 1; ln <= NR; ln++) {
     nd_active = (ln <= nd_end)
     if (ln == bd_start) {          # scan a body with a fresh tokenizer; the saved stack returns at the terminator
-      sv_sp = sp
-      for (z = 1; z <= sp; z++) { sv_stk[z] = stk[z]; sv_pc[z] = pc[z]; sv_psub[z] = psub[z]; sv_pcur[z] = pcur[z] }
-      sp = 1; stk[1] = "N"; cur = ""
+      sv_sp = sp; sv_pin = pin
+      for (z = 1; z <= sp; z++) { sv_stk[z] = stk[z]; sv_pc[z] = pc[z]; sv_psub[z] = psub[z]; sv_pcur[z] = pcur[z]; sv_ppin[z] = ppin[z] }
+      sp = 1; stk[1] = "N"; cur = ""; pin = 0
     }
     n = split(L[ln], ch, ""); pend = 0; contbs = 0; i = 1
     while (i <= n) {
@@ -450,9 +565,14 @@ END {
       }
       if (x == "(") { flush(); push("N"); i++; continue }
       if (x == ")") { if (sp > 1 && c == "N") close_sub(); else flush(); i++; continue }
-      if (x == ";" || x == "|") { flush(); i++; continue }
+      if (x == ";") { flush(); pin = 0; i++; continue }
+      if (x == "|") {               # | and |& pipe into the next command; || does not
+        flush()
+        if (nx == "|") { pin = 0; i += 2 } else { pin = 1; i += (nx == "&") ? 2 : 1 }
+        continue
+      }
       if (x == "&") {
-        if (nx == ">") { out("&"); i++ } else { flush(); i++ }
+        if (nx == ">") { out("&"); i++ } else { flush(); pin = 0; i++ }
         continue
       }
       if (x == ">") {
@@ -509,8 +629,8 @@ END {
       }
     }
     if (ln == bd_end) {
-      cur = ""; sp = sv_sp
-      for (z = 1; z <= sp; z++) { stk[z] = sv_stk[z]; pc[z] = sv_pc[z]; psub[z] = sv_psub[z]; pcur[z] = sv_pcur[z] }
+      cur = ""; sp = sv_sp; pin = sv_pin
+      for (z = 1; z <= sp; z++) { stk[z] = sv_stk[z]; pc[z] = sv_pc[z]; psub[z] = sv_psub[z]; pcur[z] = sv_pcur[z]; ppin[z] = sv_ppin[z] }
     }
   }
   flush()
@@ -523,6 +643,7 @@ case "$segs" in
     allw=($segs)
     fgp=0 dump=0 keel=0 wg=0 dflag=0 st=0 look=0 ps1=0 psh=0
     for a in ${allw[@]+"${allw[@]}"}; do
+      a=${a#"$mk"}; a=${a#"$pm"}
       case "$a" in
         -*) case "$a" in *[wg]*) wg=1 ;; esac; case "$a" in *d*) dflag=1 ;; esac ;;
         keel|keel:*|*keel-project-id*|$hx$hx$hx$hx$hx$hx$hx$hx$hx$hx$hx$hx$hx$hx$hx$hx/*) keel=1 ;;
@@ -545,19 +666,22 @@ esac
 oldifs=$IFS; IFS=$nl; segarr=($segs); IFS=$oldifs
 
 for seg in ${segarr[@]+"${segarr[@]}"}; do
-  nodump=0
+  nodump=0; pin=0
   case "$seg" in "$mk"*) nodump=1; seg=${seg#"$mk"} ;; esac
+  case "$seg" in "$pm"*) pin=1; seg=${seg#"$pm"} ;; esac
   words=($seg)
   [ ${#words[@]} -eq 0 ] && continue
 
   # Drop redirections: an input from a dotenv file is a read; output targets are writes.
-  ws=(); redir=""; j=0; n=${#words[@]}
+  # sin=1 when stdin comes from a file, heredoc or here-string.
+  ws=(); redir=""; sin=0; j=0; n=${#words[@]}
   while [ $j -lt $n ]; do
     w=${words[$j]}
     case "$w" in
-      '<') t=${words[$((j+1))]-}; j=$((j+2)); is_dotenv "$t" && redir=$t; continue ;;
-      '<<'*|'<'\(*) ws+=("$w") ;;
-      '<'*) t=${w#<}; is_dotenv "$t" && redir=$t ;;
+      '<') t=${words[$((j+1))]-}; j=$((j+2)); sin=1; is_dotenv "$t" && redir=$t; continue ;;
+      '<<'*) sin=1; ws+=("$w") ;;
+      '<'\(*) ws+=("$w") ;;
+      '<'*) sin=1; t=${w#<}; is_dotenv "$t" && redir=$t ;;
       '>'*|'&>'*|[0-9]'>'*|[0-9][0-9]'>'*)
         r=${w#*>}; r=${r#>}; r=${r#|}
         [ -z "$r" ] && j=$((j+1)) ;;
@@ -632,7 +756,8 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       gf=none; case "$c" in grep|egrep|fgrep) gf=grep ;; rg) gf=rg ;; ag) gf=ag ;; ack) gf=ack ;; esac
       quiet=0; [ "$gf" = grep ] && grep_is_quiet
       if [ $quiet -eq 0 ]; then
-        pat_given=0; nextis=""; valopt=""; globs=(); excl=(); pat_arg=""; uncertain=0; rec=0; deref=0; inc=0; ucount=0; paths=()
+        pat_given=0; nextis=""; valopt=""; globs=(); excl=(); excld=(); incl=(); pat_arg=""; uncertain=0; rec=0; deref=0; paths=()
+        ucount=0; hid=0; noign=0; rquiet=0; tnarrow=0; tenv=0; ddash=0
         for a in ${args[@]+"${args[@]}"}; do
           case "$nextis" in
             pat) nextis=""; pat_arg=$a; continue ;;
@@ -642,14 +767,16 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
                  vcheck "$valopt" "$a"; continue ;;
           esac
           if [ "$gf" != none ]; then
-            opt_kind "$gf" "$a"
+            kind=arg; [ $ddash -eq 0 ] && opt_kind "$gf" "$a"
+            case "$kind" in arg|dashdash) ;; *) optcheck "$a" ;; esac
             case "$kind" in
+              dashdash) ddash=1; continue ;;
               pat_next) pat_given=1; nextis=pat; continue ;;
               pat) pat_given=1; continue ;;
               file_next) pat_given=1; nextis=file; continue ;;
-              file_att) pat_given=1; a=${a#--file=}; [ "${a#-f}" != "$a" ] && a=${a#-f}; check_path "$a"; continue ;;
-              val) nextis=val; valopt=$a; continue ;;
-              opt) optcheck "$a"; continue ;;
+              file_att) pat_given=1; check_path "$kval"; continue ;;
+              val) nextis=val; valopt=$vopt; continue ;;
+              opt) [ -n "$kopt" ] && vcheck "$kopt" "$kval"; continue ;;
               arg) if [ $pat_given -eq 0 ]; then pat_given=1; pat_arg=$a; continue; fi
                    paths+=("$a") ;;
             esac
@@ -660,8 +787,17 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
         done
         [ -n "$pat_arg" ] && [ $uncertain -eq 1 ] && exists_dotenv "$pat_arg"
         for a in ${globs[@]+"${globs[@]}"}; do expand_glob "$a"; done
-        [ $ucount -ge 2 ] && rec=1
-        [ $rec -ne 0 ] && [ $inc -eq 0 ] && search_dotenv $rec $deref ${paths[@]+"${paths[@]}"}
+        # The tree search: grep only with -r; rg always, unless its output has no contents, a type
+        # narrows it, or it has no path and reads a pipe or redirect.
+        if [ $pat_given -eq 1 ]; then
+          case "$gf" in
+            grep) [ $rec -ne 0 ] && search_dotenv grep $deref ${paths[@]+"${paths[@]}"} ;;
+            rg) if [ $rquiet -eq 0 ] && { [ $tnarrow -eq 0 ] || [ $tenv -eq 1 ]; } &&
+                   { [ ${#paths[@]} -gt 0 ] || { [ $pin -eq 0 ] && [ $sin -eq 0 ]; }; }; then
+                  search_dotenv rg $deref ${paths[@]+"${paths[@]}"}
+                fi ;;
+          esac
+        fi
       fi ;;
   esac
 
@@ -691,8 +827,8 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
         for a in ${rest[@]+"${rest[@]}"}; do
           if [ $lskip -eq 1 ]; then lskip=0; continue; fi
           case "$a" in
-            -S|-G) lskip=1 ;;
-            -*) git_log_safe "$a" || unsafe=1
+            -*) if [ "$a" = -S ] || [ "$a" = -G ]; then lskip=1; continue; fi    # exact: -s and -g take no value
+                git_log_safe "$a" || unsafe=1
                 case "$a" in *:*) is_dotenv "${a##*:}" && { has=1; hp=${a##*:}; } ;; esac ;;
             *) is_dotenv "${a##*:}" && { has=1; hp=${a##*:}; } ;;
           esac
