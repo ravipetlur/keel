@@ -147,7 +147,7 @@ st=$'\023'                   # stands for $(git rev-parse --show-toplevel) insid
 ic=$'\022'                   # marks an rg --iglob value (compared case-insensitively)
 
 
-globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=()
+globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=(); gci=0
 # A path argument that aims at a dotenv file. Literal checks happen now; globs are queued.
 check_one() {
   local a=$1
