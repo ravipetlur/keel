@@ -13,7 +13,8 @@ function warn(n, msg) { emit("", "Wline " n ": " msg); SKIPPED++ }
 
 function stop(n) {
   emit("", "Wstopped at line " n ": unbalanced quote; nothing after it was imported")
-  SKIPPED++; stopped = 1; inq = 0; skip = 0
+  if (!skip) SKIPPED++   # an invalid key was already counted
+  stopped = 1; inq = 0; skip = 0
 }
 
 function ltrim(s) { sub(/^[ \t]+/, "", s); return s }

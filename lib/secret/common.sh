@@ -1,12 +1,26 @@
 #!/usr/bin/env bash
 # Shared helpers for keel-secret: project identity, manifest, errors.
 # Sourced by bin/keel-secret after it sets KS_HOME. Must stay bash 3.2 compatible.
-KS_TRAIL=; IMP_WARN=   # never inherited from the environment
-unset CDPATH       # a CDPATH makes cd print the directory and break path lookups
+KS_WARNS=; IMP_WARN=; KS_STORED=   # import's pending output; never inherited from the environment
+
+# Lines that belong after a failure message (import only): its warnings, then what was already stored.
+ks_trail() {
+  local nl=$'\n' t="$KS_WARNS"
+  [ -z "$IMP_WARN" ] || t="${t:+$t$nl}$IMP_WARN"
+  [ -z "$KS_STORED" ] || t="${t:+$t$nl}already stored: $KS_STORED"
+  [ -z "$t" ] || printf '%s\n' "$t" >&2
+}
+
+# ks_realdir DIR: sets KS_REALDIR to the physical path of DIR, keeping a trailing newline in a folder name.
+ks_realdir() {
+  local d
+  d="$(CDPATH= cd -- "$1" 2>/dev/null && pwd -P && printf x)" || return 1
+  d="${d%x}"; KS_REALDIR="${d%$'\n'}"
+}
 
 ks_die() { # code, message
   printf 'keel-secret: %s\n' "$2" >&2
-  [ -z "${KS_TRAIL:-}" ] || printf '%s\n' "$KS_TRAIL" >&2
+  ks_trail
   exit "$1"
 }
 
@@ -15,7 +29,7 @@ ks_needs_dev() { # reason, message lines...
   printf 'keel-secret: needs-developer: %s\n' "$reason" >&2
   local line
   for line in "$@"; do printf '%s\n' "$line" >&2; done
-  [ -z "${KS_TRAIL:-}" ] || printf '%s\n' "$KS_TRAIL" >&2
+  ks_trail
   exit 3
 }
 
@@ -48,24 +62,27 @@ ks_sha256() { # stdin -> hex digest
 ks_project_id() {
   local common idfile id
   if common="$(git rev-parse --git-common-dir 2>/dev/null)" && [ -n "$common" ]; then
-    common="$(cd "$common" 2>/dev/null && pwd -P)" || ks_die 1 "can't read the git directory"
+    ks_realdir "$common" || ks_die 1 "can't read the git directory"
+    common="$KS_REALDIR"
     idfile="$common/keel-project-id"
-    [ -L "$idfile" ] && ks_die 1 "$idfile is a symlink; refusing to use it"
+    [ -L "$idfile" ] && ks_die 1 "$(ks_quote "$idfile") is a symlink; refusing to use it"
     if [ -e "$idfile" ]; then
-      [ -f "$idfile" ] && [ -r "$idfile" ] || ks_die 1 "can't read $idfile"
+      [ -f "$idfile" ] && [ -r "$idfile" ] || ks_die 1 "can't read $(ks_quote "$idfile")"
       id="$(head -c 64 "$idfile" 2>/dev/null)"
       id="${id%%[[:space:]]*}"
       case "$id" in
-        *[!0-9a-f]*|'') ks_die 1 "$idfile is not a valid project id" ;;
+        *[!0-9a-f]*|'') ks_die 1 "$(ks_quote "$idfile") is not a valid project id" ;;
       esac
-      [ "${#id}" -eq 16 ] || ks_die 1 "$idfile is not a valid project id"
+      [ "${#id}" -eq 16 ] || ks_die 1 "$(ks_quote "$idfile") is not a valid project id"
     else
       id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-      ( umask 077; printf '%s\n' "$id" > "$idfile" ) 2>/dev/null || ks_die 1 "can't write $idfile"
+      ( umask 077; printf '%s\n' "$id" > "$idfile" ) 2>/dev/null || ks_die 1 "can't write $(ks_quote "$idfile")"
     fi
     printf '%s\n' "$id"
   else
-    printf 'path-%s\n' "$(pwd -P | tr -d '\n' | ks_sha256 | cut -c1-16)"
+    local here
+    here="$(pwd -P; printf x)"; here="${here%x}"; here="${here%$'\n'}"   # keep a trailing newline in the name
+    printf 'path-%s\n' "$(printf '%s' "$here" | ks_sha256 | cut -c1-16)"
   fi
 }
 
@@ -111,11 +128,11 @@ ks_manifest_add() { # name, [note]
   file="$(ks_manifest_path)"
   ks_manifest_guard
   if [ ! -f "$file" ]; then
-    mkdir -p "$(dirname "$file")" || ks_die 1 "can't create $(dirname "$file")"
+    mkdir -p "$(dirname "$file")" 2>/dev/null || ks_die 1 "can't create $(ks_quote "$(dirname "$file")")"
     {
       printf '%s\n' "# Secrets this project needs. Names only; each developer's values live in their own OS keychain."
       printf '%s\n' "# To set one, ask the agent (it opens a password prompt) or run: keel-secret set NAME"
-    } > "$file" || ks_die 1 "can't write $file"
+    } 2>/dev/null > "$file" || ks_die 1 "can't write $(ks_quote "$file")"
   fi
   awk -v n="$name" '{sub(/\r$/,"")} $1==n{f=1} END{exit !f}' "$file" && return 0
   if [ -s "$file" ] && [ "$(tail -c1 "$file" | od -An -tx1 | tr -d ' \n')" != 0a ]; then
@@ -137,12 +154,12 @@ ks_quote() { # shell-quote one word; leave plain words readable
   case "$1" in
     *[!\ -~]*)
       # A byte outside printable ASCII (a control or non-ASCII byte): never send it raw to a terminal.
-      local h b out="\$'"
+      local h b ch out="\$'"
       for h in $(printf '%s' "$1" | od -An -tx1 -v); do
         b=$((16#$h))
         if [ "$b" -eq 92 ]; then out="$out\\\\"
         elif [ "$b" -eq 39 ]; then out="$out\\'"
-        elif [ "$b" -ge 32 ] && [ "$b" -le 126 ]; then out="$out$(printf "\\x$h")"
+        elif [ "$b" -ge 32 ] && [ "$b" -le 126 ]; then printf -v ch "\\x$h"; out="$out$ch"
         else out="$out\\x$h"; fi
       done
       printf "%s'" "$out" ;;

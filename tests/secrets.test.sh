@@ -682,7 +682,6 @@ devcmd="$(printf '%s\n' "$out" | grep '^  cd ' | sed 's/^  //')"
 cap bash -c "$devcmd"
 check_rc "import: non-ASCII developer command round trip" "0" "$rc"
 check "import: non-ASCII summary uses escapes" 'imported 1 secret from \$'"'" "$out"
-cap ks "$tmp/proj" import $'t\n'; check_rc "import: newline in path refused" "1" "$rc"
 # a symlinked parent folder whose real name carries a C1 byte
 mkdir -p "$tmp/c1$(printf '\302\233')dir"; ln -s "$tmp/c1$(printf '\302\233')dir" "$tmp/c1link"
 printf 'C1_KEY=c1c1c1c1c1\n' > "$tmp/c1link/f.env"
@@ -704,6 +703,58 @@ SECONDS=0; cap ks "$tmp/proj" import "$tmp/long.env"; el=$SECONDS
 check "import: long unclosed quote warns" "stopped at line 1" "$out"
 [ "$el" -le 5 ]; check_rc "import: long unclosed quote is fast (${el}s)" "0" "$?"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
+
+# round 3: terminal-safe messages, scoped CDPATH, trailing-newline folders, counts
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/istore-r3"
+c1d="$tmp/p$(printf '\302\233')q"; git init -q "$c1d"
+out="$(cd "$c1d" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set C1_K --stdin 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "r14: set in a C1-named folder exit 0" "0" "$rc"
+check "r14: stored line has no raw 0x9B" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c "$(printf '\233')")"
+check "r14: stored line shows the folder escaped" "stored C1_K in .*(keel: C1_K (\$'p" "$out"
+rm -f "$c1d/.git/keel-project-id"; ln -s "$tmp/lk-target" "$c1d/.git/keel-project-id"
+out="$(cd "$c1d" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set C1_K --stdin 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "r14: symlinked id file exit 1" "1" "$rc"
+check "r14: id file error has no raw 0x9B" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c "$(printf '\233')")"
+check "r14: id file error still names the file" "is a symlink; refusing" "$out"
+rm -f "$c1d/.git/keel-project-id"
+rm -rf "$c1d/.keel"; ln -s "$tmp/lk-dir" "$c1d/.keel"
+out="$(cd "$c1d" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set C1_K --stdin 2>&1)"; seen="$seen$out"
+check "r14: manifest error has no raw 0x9B" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c "$(printf '\233')")"
+rm -f "$c1d/.keel"; : > "$c1d/.keel"
+out="$(cd "$c1d" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set C1_K --stdin 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "r14: .keel a regular file exit 1" "1" "$rc"
+check "r14: create-folder error has no raw 0x9B" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c "$(printf '\233')")"
+check "r14: create-folder error is reported" "can't create" "$out"
+# CDPATH is scoped, not unset: run children still see it; the startup path ignores it
+git init -q "$tmp/cdp"; printf 'abcdefgh1' | ks "$tmp/cdp" set CD_K --stdin >/dev/null 2>&1
+cap env CDPATH=/some/where bash -c 'cd "$1" && "$2" run --only CD_K -- sh -c '"'"'echo "cp=$CDPATH"'"'" _ "$tmp/cdp" "$ROOT/bin/keel-secret"
+check "r14: run child keeps CDPATH" "^cp=/some/where$" "$out"
+mkdir -p "$tmp/decoy/bin"
+cap bash -c 'cd "$1" && CDPATH="$2" bin/keel-secret help' _ "$ROOT" "$tmp/decoy"
+check_rc "r14: relative invocation ignores a decoy CDPATH" "0" "$rc"
+check "r14: relative invocation resolved KS_HOME" "Usage" "$out"
+# a symlink to a folder whose real name ends in a newline is refused, never confused with its sibling
+mkdir -p "$tmp/realdir" "$tmp/realdir"$'\n'
+printf 'WRONG_KEY=wrongwrong1\n' > "$tmp/realdir/f.env"; printf 'RIGHT_KEY=rightright1\n' > "$tmp/realdir"$'\n'"/f.env"
+ln -sfn "$tmp/realdir"$'\n' "$tmp/nllink"
+cap ks "$tmp/proj" import "$tmp/nllink/f.env"
+check_rc "r14: newline folder via symlink refused" "1" "$rc"
+check "r14: sibling folder's key not imported" "" "$(printf '%s' "$out" | grep -e WRONG_KEY -e RIGHT_KEY)"
+# a real file named "t<newline>" next to a decoy "t": the path is refused, the decoy is not read
+mkdir -p "$tmp/nlf"; printf 'DECOY_KEY=decoydecoy1\n' > "$tmp/nlf/t"; printf 'REAL_KEY=realreal12\n' > "$tmp/nlf/t"$'\n'
+cap bash -c 'cd "$1" && "$2" import "$3"' _ "$tmp/nlf" "$ROOT/bin/keel-secret" $'t\n'
+check_rc "import: newline path with a real t-newline file refused" "1" "$rc"
+check "import: decoy t not imported" "" "$(printf '%s' "$out" | grep -e DECOY_KEY -e REAL_KEY)"
+# skipped entries are counted once
+printf 'PRE_C=prepreprep1\nbad-key="x" junk\n' > "$tmp/cnt.env"
+cap ks "$tmp/proj" import "$tmp/cnt.env"
+check "import: invalid key with a bad quote counts one entry" "1 entry was skipped" "$out"
+# N4 residual: .keel is a regular file, so the manifest write fails after the value was stored
+git init -q "$tmp/i-rf"; : > "$tmp/i-rf/.keel"; printf 'RF_KEY=rfrfrfrf12\nRF2_KEY=rfrfrfrf34\n' > "$tmp/rf.env"
+cap ks "$tmp/i-rf" import "$tmp/rf.env"
+check_rc "import: manifest write failure exit 1" "1" "$rc"
+check "import: manifest failure still lists the stored name" "^already stored: RF_KEY$" "$out"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE
 
 # nothing derived from any value in any output captured above
 leaked=
