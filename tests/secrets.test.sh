@@ -149,7 +149,8 @@ capin() { local v="$1"; shift; out="$(printf '%s' "$v" | "$@" 2>&1)"; rc=$?; see
 rt() { # os-agnostic round trip: dir, name, expected
   EXPECT="$3" libeval "$1" 'ks_load_backend; v=$(be_get "$(ks_account '"$2"')"); [ "$v" = "$EXPECT" ] && echo same'
 }
-for os in macos linux; do
+export KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+for os in macos linux windows; do
   export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/store-$os"
   rm -rf "$KEEL_FAKE_STORE"
   git init -q "$tmp/b-$os"; p="$tmp/b-$os"
@@ -249,7 +250,21 @@ check "macos: failed write keeps old value" "same" "$(rt "$odd" API_KEY "$V1")"
 export KEEL_SECRET_OS=linux
 capin "$V1" env KEEL_FAKE_NO_DBUS=1 bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$tmp/b-linux" "$ROOT/bin/keel-secret"
 check_rc "linux: no dbus exits 4" "4" "$rc"
-unset KEEL_SECRET_OS KEEL_FAKE_STORE
+
+# windows: size limit and one PowerShell call for get_all
+export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/store-win2"
+BIG="$(printf 'a%.0s' $(seq 2561))"
+capin "$BIG" ks "$tmp/b-windows" set BIGONE --stdin
+check_rc "windows: too big exit" "1" "$rc"
+check "windows: too big message" "too large for Windows Credential Manager" "$out"
+OK2560="$(printf 'a%.0s' $(seq 2560))"
+capin "$OK2560" ks "$tmp/b-windows" set EDGE --stdin
+check_rc "windows: 2560 bytes accepted" "0" "$rc"
+for n in G1 G2; do capin "SENTINELwin-$n" ks "$tmp/b-windows" set "$n" --stdin; done
+rm -f "$KEEL_FAKE_STORE/calls"
+check "windows: get_all values" "A:1:SENTINELwin-G1|B:1:SENTINELwin-G2|C:0:|" "$(EXPECT= libeval "$tmp/b-windows" 'ks_load_backend; ks_get_all "$(ks_account G1)" "$(ks_account G2)" "$(ks_account G3)"; echo "A:${KS_HAS[0]}:${KS_VAL[0]}|B:${KS_HAS[1]}:${KS_VAL[1]}|C:${KS_HAS[2]}:${KS_VAL[2]}|"')"
+check "windows: get_all is one call" "^1$" "$(wc -l < "$KEEL_FAKE_STORE/calls" | tr -d ' ')"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
 
 # nothing derived from any value in any output captured above
 leaked=

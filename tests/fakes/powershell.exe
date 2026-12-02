@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Test fake for powershell.exe running lib/secret/store.ps1. Ignores its arguments and speaks
+# the same line protocol (put/get/del/has) over stdin/stdout, storing under $KEEL_FAKE_STORE.
+set -u
+store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
+mkdir -p "$store"
+echo call >> "$store/calls"
+if printf 'QQ==' | base64 -d >/dev/null 2>&1; then d=-d; else d=-D; fi
+TAB=$'\t'
+while IFS="$TAB" read -r op acct a b; do
+  f="$store/$(printf 'keel:%s' "$acct" | od -An -tx1 -v | tr -d ' \n').cred"
+  case "$op" in
+    put)
+      size="$(printf '%s' "$b" | base64 "$d" | LC_ALL=C wc -c | tr -d ' ')"
+      if [ "$size" -gt 2560 ]; then echo 'err too-big'
+      else printf '%s' "$a" | base64 "$d" > "$f.label"; printf '%s' "$b" > "$f"; echo ok; fi ;;
+    get) if [ -f "$f" ]; then echo "val $(cat "$f")"; else echo missing; fi ;;
+    del) if [ -f "$f" ]; then rm -f "$f" "$f.label"; echo ok; else echo missing; fi ;;
+    has) if [ -f "$f" ]; then echo yes; else echo no; fi ;;
+    *) echo 'err unknown-op' ;;
+  esac
+done
