@@ -128,5 +128,57 @@ ln -s "$ROOT/bin/keel-secret" "$tmp/shim"
 # same-shell helper (R4) sanity
 check "core: libeval" "yes" "$(libeval "$tmp/proj" 'ks_valid_name OK_1 && echo yes')"
 
+# backends, set --stdin, list, rm (fakes only; never the real keychain)
+V1='sk_test_SENTINEL "q" $x \ end'
+V2=$'caf\xc3\xa9-SENTINEL-\x09tab'
+V3=$'-----BEGIN KEY-----\nSENTINELline2abc\n-----END KEY-----'
+V4='deadbeef00112233'
+export PATH="$ROOT/tests/fakes:$PATH"
+for os in macos linux; do
+  export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/store-$os"
+  rm -rf "$KEEL_FAKE_STORE"
+  seen=""
+  git init -q "$tmp/b-$os"; p="$tmp/b-$os"
+  out="$(printf '%s' "$V1" | ks "$p" set API_KEY --stdin 2>&1)"; rc=$?; seen="$seen$out"
+  check "$os: set stores" "stored API_KEY in" "$out"
+  check "$os: set exit 0" "0" "$rc"
+  for pair in "V1:$V1" "V2:$V2" "V3:$V3" "V4:$V4"; do
+    vn="${pair%%:*}"; vv="${pair#*:}"
+    printf '%s' "$vv" | ks "$p" set API_KEY --stdin >/dev/null 2>&1
+    check "$os: round trip exact $vn" "same" "$(EXPECT="$vv" libeval "$p" 'ks_load_backend; v=$(be_get "$(ks_account API_KEY)"); [ "$v" = "$EXPECT" ] && echo same')"
+  done
+  printf 'abcdefgh\n\n' | ks "$p" set TRIM --stdin >/dev/null 2>&1
+  check "$os: trailing newline stripped" "same" "$(EXPECT=abcdefgh libeval "$p" 'ks_load_backend; v=$(be_get "$(ks_account TRIM)"); [ "$v" = "$EXPECT" ] && echo same')"
+  out="$(printf '\n' | ks "$p" set EMPTY --stdin 2>&1)"; rc=$?; seen="$seen$out"
+  check "$os: empty refused" "1" "$rc"
+  out="$(printf 'abc' | ks "$p" set SHORT --stdin 2>&1 >/dev/null)"; seen="$seen$out"
+  check "$os: short warns" "shorter than 8" "$out"
+  check "$os: manifest gets name" "^API_KEY$" "$(cat "$p/.keel/secrets")"
+  printf 'OTHER  # a note\n' >> "$p/.keel/secrets"
+  out="$(ks "$p" list 2>&1)"; seen="$seen$out"
+  check "$os: list shows set" "^API_KEY  set$" "$out"
+  check "$os: list shows missing with note" "^OTHER  missing  # a note$" "$out"
+  out="$(ks "$p" rm API_KEY 2>&1)"; seen="$seen$out"
+  check "$os: rm" "^removed API_KEY$" "$out"
+  check "$os: list after rm" "^API_KEY  missing$" "$(ks "$p" list 2>&1)"
+  ks "$p" rm API_KEY >/dev/null 2>&1; check "$os: rm again fails" "1" "$?"
+  odd="$tmp/my \"odd\" prøj-$os"; git init -q "$odd"
+  printf '%s' "$V1" | ks "$odd" set API_KEY --stdin >/dev/null 2>&1; check "$os: odd folder name" "0" "$?"
+  hex1="$(printf '%s' "$V1" | od -An -tx1 | tr -d ' \n')"
+  b64="$(printf '%s' "$V1" | base64 | tr -d '\n')"
+  case "$seen" in *SENTINEL*|*deadbeef00112233*|*"$hex1"*|*"$b64"*) leaked=leak ;; *) leaked= ;; esac
+  check "$os: no leak" "" "$leaked"
+done
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/store-sb"
+out="$(printf '%s' "$V1" | KEEL_FAKE_SANDBOX=1 ks "$odd" set API_KEY --stdin 2>&1)"; rc=$?
+check "macos: sandbox write exit 3" "3" "$rc"
+check "macos: sandbox machine line" "keel-secret: needs-developer: sandbox" "$(printf '%s\n' "$out" | sed -n 1p)"
+check "macos: sandbox dev command" "cd '" "$out"
+case "$out" in *SENTINEL*) leaked=leak ;; *) leaked= ;; esac; check "macos: sandbox no leak" "" "$leaked"
+export KEEL_SECRET_OS=linux
+printf '%s' "$V1" | KEEL_FAKE_NO_DBUS=1 ks "$tmp/b-linux" set API_KEY --stdin >/dev/null 2>&1
+check "linux: no dbus exits 4" "4" "$?"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

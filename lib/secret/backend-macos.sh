@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# macOS Keychain backend (via `security`). Sourced by common.sh; bash 3.2 compatible.
+# Values printable-ASCII are stored raw; anything else as "keel-b64:" + base64, because
+# `security -w` prints non-printable values as hex.
+
+be_label() { echo "macOS Keychain"; }
+
+be_ready() {
+  command -v security >/dev/null 2>&1 && return 0
+  echo "keel-secret: the macOS 'security' tool was not found" >&2
+  return 4
+}
+
+be_has() { security find-generic-password -s keel -a "$1" >/dev/null 2>&1; }
+
+# be_put ACCOUNT LABEL; value on stdin.
+be_put() {
+  local acct="$1" label val enc hex err
+  label="$(printf '%s' "$2" | tr -d '"\\\r\n')"
+  val="$(cat; printf x)"; val="${val%x}"
+  enc="$val"
+  case "$val" in
+    keel-b64:*) enc= ;;
+    *[!\ -~]*) enc= ;;
+  esac
+  if [ -z "$enc" ] && [ -n "$val" ]; then
+    enc="keel-b64:$(printf '%s' "$val" | base64 | tr -d '\n')"
+  fi
+  hex="$(printf '%s' "$enc" | od -An -tx1 | tr -d ' \n')"
+  val=
+  err="$(printf 'add-generic-password -U -s keel -a %s -l "%s" -X %s\n' "$acct" "$label" "$hex" \
+    | security -i 2>&1 >/dev/null)"
+  case "$err" in *"Operation not permitted"*) return 10 ;; esac
+  be_has "$acct" || return 1
+  return 0
+}
+
+be_get() {
+  local out b d
+  out="$(security find-generic-password -s keel -a "$1" -w 2>/dev/null)" || return 1
+  case "$out" in
+    keel-b64:*)
+      b="${out#keel-b64:}"
+      if printf 'QQ==' | base64 -d >/dev/null 2>&1; then d=-d; else d=-D; fi
+      printf '%s' "$b" | base64 "$d" ;;
+    *) printf '%s' "$out" ;;
+  esac
+}
+
+be_del() {
+  be_has "$1" || return 1
+  security delete-generic-password -s keel -a "$1" >/dev/null 2>&1
+}

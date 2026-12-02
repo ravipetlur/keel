@@ -140,3 +140,32 @@ ks_dev_cmd() { # args...
   for a in "$@"; do printf ' %s' "$(ks_quote "$a")"; done
   printf '\n'
 }
+
+ks_load_backend() {
+  local os file
+  os="$(ks_os)"
+  file="$KS_HOME/lib/secret/backend-$os.sh"
+  [ -f "$file" ] || ks_die 4 "no secret store backend for this system ($os)"
+  # shellcheck disable=SC1090
+  . "$file"
+}
+
+# ks_get_all ACCOUNT... fills KS_VAL[i] and KS_HAS[i] (1/0) in argument order.
+# A backend may define be_get_all to replace this loop.
+ks_get_all() {
+  KS_VAL=(); KS_HAS=()
+  if declare -F be_get_all >/dev/null 2>&1; then be_get_all "$@"; return; fi
+  local a i=0 v
+  for a in "$@"; do
+    if v="$(be_get "$a")"; then KS_HAS[$i]=1; KS_VAL[$i]="$v"
+    else KS_HAS[$i]=0; KS_VAL[$i]=; fi
+    i=$((i+1))
+  done
+}
+
+ks_manifest_note() { # name -> the note after '#', if any
+  local file; file="$(ks_manifest_path)"
+  ks_manifest_guard
+  [ -f "$file" ] || return 0
+  awk -v n="$1" '{sub(/\r$/,"")} $1==n{i=index($0,"#"); if(i){s=substr($0,i+1); sub(/^ +/,"",s); print s} exit}' "$file"
+}
