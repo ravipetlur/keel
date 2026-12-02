@@ -70,7 +70,7 @@ grep_glob_hit() {
     *\{*,*\}*)
       pre=${g%%\{*}; rest=${g#*\{}; items=${rest%%\}*}; post=${rest#*\}}
       local IFS=,; local cands=($items)
-      for cand in "${cands[@]}"; do grep_glob_hit "$pre$cand$post" && return 0; done
+      for cand in ${cands[@]+"${cands[@]}"}; do grep_glob_hit "$pre$cand$post" && return 0; done
       return 1 ;;
   esac
   glob_one "$g"
@@ -106,84 +106,154 @@ has_manifest() {
   [ -f "$top/.keel/secrets" ]
 }
 
-# One linear awk pass: drop heredoc bodies (data, not commands) unless a shell or interpreter
-# receives them or an unquoted body runs $( ) or backticks; strip quotes; split into one
-# command segment per line on ; & | ( ) and backticks. A heredoc with no terminator line is
-# not skipped, and << inside quotes or $(( )) is not a heredoc.
+# One linear awk pass over the whole command, quote-aware. A context stack tracks '..', "..",
+# $( ) (a new command context even inside "..."), backticks and $(( )). Inside quotes, operators
+# and newlines become inert placeholder bytes, so a quoted string stays one argument and never
+# starts a new segment. Outside quotes, ; & | ( ) backticks and newlines split the command into
+# one segment per line (redirections like 2>&1 and &> stay whole). Quotes are removed.
+# Heredoc bodies are dropped when every command that could receive them only stores or
+# transforms text; otherwise they are scanned (python/node bodies are marked so env asks skip them).
 segs=$(printf '%s\n' "$cmd" | awk -v q="'" '
-function is_interp(pre, rest,    k, i, c, n, w, ws, j, d) {
-  k = 0
-  for (i = length(pre); i >= 1; i--) {
-    c = substr(pre, i, 1)
-    if (c == ";" || c == "&" || c == "|" || c == "(" || c == "`") { k = i; break }
-  }
-  n = split(substr(pre, k + 1), ws, /[ \t]+/)
-  d = 0
-  for (j = 1; j <= n; j++) {
-    w = ws[j]
-    if (w == "" || w ~ /^[A-Za-z_][A-Za-z0-9_]*=/) continue
-    sub(/^.*\//, "", w)
-    if (w ~ /^(command|builtin|exec|time|nohup|nice)$/) continue
-    d = (w ~ /^(sh|bash|zsh|dash|ksh|fish|python[0-9.]*|node|ruby|perl|php|osascript|ssh|sudo|eval|xargs|env|source|pwsh|powershell)$/)
-    break
-  }
-  if (!d && rest ~ /\|[ \t]*(sudo[ \t]+)?(sh|bash|zsh|dash|ksh|fish|python[0-9.]*|node|ruby|perl|php|ssh|xargs|eval)([ \t]|$)/) d = 1
-  return d
+BEGIN {
+  PH[";"] = "\001"; PH["&"] = "\002"; PH["|"] = "\003"; PH["("] = "\004"
+  PH[")"] = "\005"; PH["<"] = "\006"; PH[">"] = "\007"; PH["`"] = "\010"
+  SAFE = " cat tee git gh wc sort head tail grep egrep fgrep rg base64 jq yq tr cut uniq column fold nl "
+  SHELLS = " sh bash zsh dash ksh fish "
+  sp = 1; stk[1] = "N"; nd_end = 0
 }
-function find_hd(s,    n, i, ch, ins, ind, ar, j, d, qd, c2, e) {
-  n = length(s); ins = 0; ind = 0; ar = 0
-  for (i = 1; i <= n; i++) {
-    ch = substr(s, i, 1)
-    if (ins) { if (ch == q) ins = 0; continue }
-    if (ind) { if (ch == "\\") i++; else if (ch == "\"") ind = 0; continue }
-    if (ch == "\\") { i++; continue }
-    if (ch == q) { ins = 1; continue }
-    if (ch == "\"") { ind = 1; continue }
-    if (ch == "$" && substr(s, i, 3) == "$((") { ar++; i += 2; continue }
-    if (ar > 0 && ch == ")" && substr(s, i, 2) == "))") { ar--; i++; continue }
-    if (ch == "<" && ar == 0 && substr(s, i, 2) == "<<") {
-      if (substr(s, i, 3) == "<<<") { i += 2; continue }
-      j = i + 2
-      if (substr(s, j, 1) == "-") j++
-      while (substr(s, j, 1) == " " || substr(s, j, 1) == "\t") j++
-      d = ""; qd = 0
-      while (j <= n) {
-        c2 = substr(s, j, 1)
-        if (c2 == " " || c2 == "\t" || c2 == ";" || c2 == "&" || c2 == "|" || c2 == "(" || c2 == ")" || c2 == "<" || c2 == ">") break
-        if (c2 == "\\") { qd = 1; j++; d = d substr(s, j, 1); j++; continue }
-        if (c2 == q || c2 == "\"") {
-          qd = 1; e = c2; j++
-          while (j <= n && substr(s, j, 1) != e) { d = d substr(s, j, 1); j++ }
-          j++; continue
-        }
-        d = d c2; j++
-      }
-      if (d == "") { i++; continue }
-      hd_delim = d; hd_quoted = qd; hd_pre = substr(s, 1, i - 1); hd_rest = substr(s, j)
-      return 1
-    }
+function ph(x) { return (x in PH) ? PH[x] : x }
+function out(s) { cur = cur s }
+function flush() { if (cur != "") print (nd_active ? "\017" : "") cur; cur = "" }
+function push(c) { sp++; stk[sp] = c; pc[sp] = 0 }
+function cmd_word(seg,    n, w, j, x) {
+  gsub("[\"" q "]", "", seg)
+  n = split(seg, w, /[ \t]+/)
+  j = 1
+  while (j <= n) {
+    x = w[j]
+    if (x == "") { j++; continue }
+    if (x ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { j++; continue }
+    if (x ~ /^([0-9]*>|<)/) { if (x ~ /^[0-9]*>>?$/ || x == "<") j++; j++; continue }
+    sub(/^.*\//, "", x)
+    if (x == "env" || x == "command" || x == "sudo") { j++; while (j <= n && (w[j] ~ /^-/ || w[j] ~ /=/)) j++; continue }
+    return x
   }
+  return ""
+}
+function all_in(set, pre, rest,    w, st, n, k) {
+  w = cmd_word(pre)
+  if (w != "" && index(set, " " w " ") == 0) return 0
+  gsub("[\"" q "]", "", rest)
+  n = split(rest, st, /[|;&]/)
+  for (k = 1; k <= n; k++) { w = cmd_word(st[k]); if (w != "" && index(set, " " w " ") == 0) return 0 }
+  return 1
+}
+function any_shell(pre, rest,    w, st, n, k) {
+  if (index(SHELLS, " " cmd_word(pre) " ")) return 1
+  gsub("[\"" q "]", "", rest)
+  n = split(rest, st, /[|;&]/)
+  for (k = 1; k <= n; k++) if (index(SHELLS, " " cmd_word(st[k]) " ")) return 1
   return 0
 }
-function emit(s) {
-  gsub("[\"" q "]", "", s)
-  gsub(/[;&|()`]/, "\n", s)
-  print s
-}
+function simple_emit(s) { gsub("[\"" q "]", "", s); gsub(/[;&|()`]/, "\n", s); print s }
 { L[NR] = $0 }
 END {
   for (ln = 1; ln <= NR; ln++) {
-    emit(L[ln])
-    if (!find_hd(L[ln])) continue
-    for (t = ln + 1; t <= NR; t++) {
-      x = L[t]; sub(/^[ \t]+/, "", x); sub(/[ \t\r]+$/, "", x)
-      if (x == hd_delim) break
+    nd_active = (ln <= nd_end)
+    n = split(L[ln], ch, ""); pend = 0; contbs = 0; i = 1
+    while (i <= n) {
+      x = ch[i]; nx = ch[i + 1]; c = stk[sp]
+      if (c == "S") { if (x == q) sp--; else out(ph(x)); i++; continue }
+      if (c == "D") {
+        if (x == "\\") {
+          if (nx == "\"" || nx == "$" || nx == "`" || nx == "\\") { out(ph(nx)); i += 2 } else { out("\\"); i++ }
+          continue
+        }
+        if (x == "\"") { sp--; i++; continue }
+        if (x == "$" && nx == "(") {
+          if (ch[i + 2] == "(") { push("A"); i += 3 } else { push("N"); flush(); i += 2 }
+          continue
+        }
+        if (x == "`") { push("B"); flush(); i++; continue }
+        out(ph(x)); i++; continue
+      }
+      if (c == "A") {
+        if (x == "(") pc[sp]++
+        else if (x == ")") {
+          if (pc[sp] > 0) pc[sp]--
+          else if (nx == ")") { sp--; i += 2; continue }
+        }
+        out(ph(x)); i++; continue
+      }
+      # N or B: command text
+      if (x == "\\") { if (i < n) { out(ph(nx)); i += 2 } else { contbs = 1; i++ }; continue }
+      if (x == "#" && (cur == "" || substr(cur, length(cur), 1) ~ /[ \t]/)) break
+      if (x == q) { push("S"); i++; continue }
+      if (x == "\"") { push("D"); i++; continue }
+      if (x == "`") { if (c == "B") sp--; else push("B"); flush(); i++; continue }
+      if (x == "$" && nx == "(") {
+        if (ch[i + 2] == "(") { push("A"); i += 3 } else { push("N"); flush(); i += 2 }
+        continue
+      }
+      if (x == "(") { push("N"); flush(); i++; continue }
+      if (x == ")") { if (sp > 1 && c == "N") sp--; flush(); i++; continue }
+      if (x == ";" || x == "|") { flush(); i++; continue }
+      if (x == "&") {
+        if (nx == ">") { out("&"); i++ } else { flush(); i++ }
+        continue
+      }
+      if (x == ">") {
+        if (nx == "&" && ch[i + 2] ~ /[0-9-]/) { out(">&"); i += 2; continue }
+        if (nx == "|") { out(">|"); i += 2; continue }
+        out(">"); i++; continue
+      }
+      if (x == "<") {
+        if (nx == "(") { push("N"); flush(); i += 2; continue }
+        if (nx == "<") {
+          if (ch[i + 2] == "<") { out("<<<"); i += 3; continue }
+          j = i + 2
+          if (ch[j] == "-") j++
+          while (ch[j] == " " || ch[j] == "\t") j++
+          d = ""; qd = 0
+          while (j <= n) {
+            c2 = ch[j]
+            if (index(" \t;&|()<>", c2) > 0) break
+            if (c2 == "\\") { qd = 1; j++; d = d ch[j]; j++; continue }
+            if (c2 == q || c2 == "\"") {
+              qd = 1; e = c2; j++
+              while (j <= n && ch[j] != e) { d = d ch[j]; j++ }
+              j++; continue
+            }
+            d = d c2; j++
+          }
+          if (d != "" && !pend) {
+            pend = 1; hd_delim = d; hd_q = qd; hd_pre = cur; hd_rest = ""
+            for (k = j; k <= n; k++) hd_rest = hd_rest ch[k]
+          }
+          out("<<"); i += 2; continue
+        }
+        out("<"); i++; continue
+      }
+      out(x); i++
     }
-    if (t > NR || is_interp(hd_pre, hd_rest)) continue
-    for (b = ln + 1; b < t; b++)
-      if (!hd_quoted && (index(L[b], "$(") || index(L[b], "`"))) emit(L[b])
-    ln = t
+    if (contbs) out(" ")
+    else if (stk[sp] == "N" || stk[sp] == "B") flush()
+    else out("\016")
+    if (pend && !contbs && (stk[sp] == "N" || stk[sp] == "B")) {
+      for (t = ln + 1; t <= NR; t++) {
+        y = L[t]; sub(/^[ \t]+/, "", y); sub(/[ \t\r]+$/, "", y)
+        if (y == hd_delim) break
+      }
+      if (t <= NR) {
+        if (all_in(SAFE, hd_pre, hd_rest)) {
+          for (b = ln + 1; b < t; b++)
+            if (!hd_q && (index(L[b], "$(") || index(L[b], "`"))) simple_emit(L[b])
+          ln = t
+        } else if (!any_shell(hd_pre, hd_rest)) nd_end = t
+      }
+    }
   }
+  flush()
 }')
 
 # keel's keychain items, checked over the whole command so a split by $( ) cannot hide a flag.
@@ -215,10 +285,11 @@ esac
 readers=" cat tac head tail less more sed awk gawk mawk grep egrep fgrep rg ag ack bat batcat nl cut sort uniq tr od xxd hexdump strings base64 paste column fold diff comm join pr rev fmt expand "
 wrappers=" sudo command builtin exec time nohup nice xargs "
 skipwords=" { } ! then do else if elif while until "
+mk=$'\017'
 
 oldifs=$IFS; IFS=$nl; segarr=($segs); IFS=$oldifs
 
-globs=()
+globs=(); excl=()
 # A path argument that aims at a dotenv file. Literal checks happen now; globs are queued.
 check_one() {
   local a=$1
@@ -233,24 +304,36 @@ check_path() {  # {a,b} lists recurse on every candidate
     *\{*,*\}*)
       pre=${a%%\{*}; rest=${a#*\{}; items=${rest%%\}*}; post=${rest#*\}}
       local IFS=,; local cands=($items)
-      for cand in "${cands[@]}"; do check_path "$pre$cand$post"; done ;;
+      for cand in ${cands[@]+"${cands[@]}"}; do check_path "$pre$cand$post"; done ;;
     *) check_one "$a" ;;
   esac
 }
-# Expand only the last path component, in the literal parent directory, the way the shell would.
+# Expand a glob the way the shell would. A glob in the directory part must be expanded in full,
+# with a cap on matches; otherwise only the last component is expanded, in the literal parent.
 expand_glob() {
-  local a=$1 dir pat f
+  local a=$1 dir pat f cnt b=${1##*/}
   case "$a" in
-    */*) dir=${a%/*}; pat=${a##*/}; [ -z "$dir" ] && dir=/ ;;
+    */*) dir=${a%/*}; pat=$b; [ -z "$dir" ] && dir=/ ;;
     *) dir=.; pat=$a ;;
   esac
-  case "$dir" in *[\*\?\[]*) return 0 ;; esac
+  case "$dir" in
+    *[\*\?\[]*)
+      glob_one "$b" && deny_glob "$a"
+      ( set +f; shopt -s nullglob; CDPATH= cd -- "$cwd" 2>/dev/null || exit 0
+        cnt=0
+        for f in $a; do
+          is_dotenv "$f" && exit 7
+          cnt=$((cnt+1)); [ $cnt -ge 500 ] && exit 0
+        done; exit 0 )
+      [ $? -eq 7 ] && deny_glob "$a"
+      return 0 ;;
+  esac
   case "$dir" in /*) ;; *) dir=$cwd/$dir ;; esac
   ( set +f; shopt -s nullglob; CDPATH= cd -- "$dir" 2>/dev/null || exit 0
     for f in $pat; do is_dotenv "$f" && exit 7; done; exit 0 )
   [ $? -eq 7 ] && deny_glob "$a"
 }
-# Any argument that names an existing dotenv file, whatever role it plays for the command.
+# An argument that names an existing dotenv file, whatever role it plays for the command.
 exists_dotenv() {
   local a=$1 f
   case "$a" in -*=*) a=${a#*=} ;; -*|'') return 0 ;; esac
@@ -258,9 +341,42 @@ exists_dotenv() {
   [ -f "$f" ] && is_dotenv "$f" && deny_dotenv "$a"
   return 0
 }
+deny_search() {
+  decide deny "[keel secrets] This search would read $1, which holds secret values. For grep add --exclude='.env*', or use rg without --hidden/--no-ignore. Or run commands with: keel-secret run -- <cmd>"
+}
+# A recursive search walks into dotenv files unless an exclusion covers each one.
+search_dotenv() {
+  local p found f b x covered oi=$IFS
+  [ $# -eq 0 ] && set -- .
+  for p in "$@"; do
+    case "$p" in *[\*\?\[]*) continue ;; esac
+    found=$( cd -- "$cwd" 2>/dev/null && find "$p" -maxdepth 4 -type f \
+      \( -iname .env -o -iname '.env.*' -o -iname '*.env' -o -iname .envrc -o -iname '.envrc.*' \) \
+      ! -iname '*.example' ! -iname '*.sample' ! -iname '*.template' ! -iname '*.dist' ! -iname '*.defaults' \
+      -print 2>/dev/null | head -20 )
+    [ -z "$found" ] && continue
+    IFS=$nl
+    for f in $found; do
+      b=${f##*/}; covered=0
+      for x in ${excl[@]+"${excl[@]}"}; do case "$b" in $x) covered=1 ;; esac; done
+      [ $covered -eq 0 ] && { IFS=$oi; deny_search "$f"; }
+    done
+    IFS=$oi
+  done
+}
+# Values of search options: globs that include files, and exclusions.
+vcheck() {  # option, value
+  case "$1" in
+    -g|--glob|--iglob|--include)
+      case "$2" in '!'*) excl+=("${2#!}") ;; *) grep_glob_hit "$2" && deny_glob "$2" ;; esac ;;
+    --exclude) excl+=("$2") ;;
+  esac
+}
 
-# Option arity of the search tools (case-sensitive: -E is not -e).
-# kind: pat_next (value is the pattern), pat, file_next / file_att (value is a pattern file), val (skip next), opt, arg
+# Option arity of the search tools (case-sensitive: -E is not -e). Sets kind:
+#   pat_next (value is the pattern), pat, file_next / file_att (value is a pattern file),
+#   val (value follows), opt, arg; and uncertain=1 for an option this table does not know.
+known_long=" recursive dereference-recursive hidden no-ignore no-ignore-vcs no-ignore-dot no-ignore-parent no-ignore-global line-number ignore-case no-messages with-filename no-filename word-regexp line-regexp invert-match fixed-strings extended-regexp perl-regexp basic-regexp only-matching null null-data text binary binary-files color colour no-color smart-case case-sensitive count files-with-matches files-without-match quiet silent include exclude exclude-dir exclude-from glob iglob type type-not files heading no-heading column json stats follow max-count context after-context before-context unrestricted pcre2 multiline vimgrep sort sortr no-line-number trim label initial-tab byte-offset no-config debug trace line-buffered mmap no-mmap invert files-with-matches "
 opt_kind() {  # tool, argument
   shopt -u nocasematch
   kind=opt
@@ -284,16 +400,65 @@ opt_kind() {  # tool, argument
           ack)  case "$2" in
                   -A|-B|-C|-m|-g|--max-count|--after-context|--before-context|--context|--pager|--output) kind=val ;;
                 esac ;;
-        esac ;;
+        esac
+        if [ "$kind" = opt ]; then
+          case "$2" in
+            --) ;;
+            --*) n=${2#--}; n=${n%%=*}; case "$known_long" in *" $n "*) ;; *) uncertain=1 ;; esac ;;
+            *) case "$1" in
+                 grep) set_letters='AaBbCcdDEeFfGHhIiJLlmnoPqRrsTUuVvwxyZz' ;;
+                 rg)   set_letters='AaBbCcdEeFfgHhIijLlMmNnoPpqrSsTtUuVvwxz.' ;;
+                 ag)   set_letters='ABCaDfFGgHhiLlmnoQqrSstUuvVWwz' ;;
+                 *)    set_letters='ABCcfFgHhiIjklLmnNoOqrRsStTvVwxz' ;;
+               esac
+               case "${2#-}" in *[!${set_letters}0-9]*) uncertain=1 ;; esac ;;
+          esac
+        fi ;;
     *) kind=arg ;;
   esac
   shopt -s nocasematch
 }
+# Recursion and quiet flags, evaluated case-sensitively.
+optcheck() {  # option
+  shopt -u nocasematch
+  case "$gf" in
+    grep) case "$1" in --recursive|--dereference-recursive) rec=1 ;; --*) ;; -*[rR]*) rec=1 ;; esac ;;
+    rg)   case "$1" in --hidden|--no-ignore*) rec=1 ;; --*) ;; -*[u.]*) rec=1 ;; esac ;;
+  esac
+  shopt -s nocasematch
+  case "$1" in
+    --include=*|--glob=*|--iglob=*|--exclude=*) vcheck "${1%%=*}" "${1#*=}" ;;
+  esac
+}
+grep_is_quiet() {
+  local x
+  shopt -u nocasematch
+  for x in ${args[@]+"${args[@]}"}; do
+    case "$x" in
+      --quiet|--silent|--files-with-matches|--files-without-match|--count) quiet=1 ;;
+      --*) ;;
+      -*[qlLc]*) quiet=1 ;;
+    esac
+  done
+  shopt -s nocasematch
+}
 
 has_sub() { local x; for x in ${args[@]+"${args[@]}"}; do [ "$x" = "$1" ] && return 0; done; return 1; }
+envask() { [ "$nodump" -eq 1 ] || ask_env=1; }
+
+# git log prints no file contents with these options; anything else may print a patch.
+git_log_safe() {
+  case "$1" in
+    --oneline|--stat|--shortstat|--numstat|--name-only|--name-status|--format*|--pretty*|--all|--full-history|--follow|-n*|--max-count*|--since*|--until*|--after*|--before*|--author*|--committer*|--grep*|--graph|--decorate*|--date*|--abbrev*|--no-merges|--merges|--reverse|--first-parent|--simplify-by-decoration|--no-pager|--) return 0 ;;
+    -[0-9]*) return 0 ;;
+  esac
+  return 1
+}
 
 ask_env=0
 for seg in ${segarr[@]+"${segarr[@]}"}; do
+  nodump=0
+  case "$seg" in "$mk"*) nodump=1; seg=${seg#"$mk"} ;; esac
   words=($seg)
   [ ${#words[@]} -eq 0 ] && continue
 
@@ -305,7 +470,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       '<') t=${words[$((j+1))]-}; j=$((j+2)); is_dotenv "$t" && redir=$t; continue ;;
       '<<'*|'<'\(*) ws+=("$w") ;;
       '<'*) t=${w#<}; is_dotenv "$t" && redir=$t ;;
-      '>'*|[0-9]'>'*|[0-9][0-9]'>'*)
+      '>'*|'&>'*|[0-9]'>'*|[0-9][0-9]'>'*)
         r=${w#*>}; r=${r#>}; r=${r#|}
         [ -z "$r" ] && j=$((j+1)) ;;
       *) ws+=("$w") ;;
@@ -340,7 +505,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
 
   if [ $i -ge $n ]; then
     # Nothing after env (and its assignments) means it prints the environment.
-    [ $is_env -eq 1 ] && ask_env=1
+    [ $is_env -eq 1 ] && envask
     continue
   fi
   c=${ws[$i]##*/}
@@ -351,28 +516,38 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   case "$readers" in
     *" $c "*)
       gf=none; case "$c" in grep|egrep|fgrep) gf=grep ;; rg) gf=rg ;; ag) gf=ag ;; ack) gf=ack ;; esac
-      pat_given=0; skipnext=0; filenext=0; globs=()
-      for a in ${args[@]+"${args[@]}"}; do
-        exists_dotenv "$a"
-        if [ $skipnext -eq 1 ]; then skipnext=0; continue; fi
-        if [ $filenext -eq 1 ]; then filenext=0; check_path "$a"; continue; fi
-        if [ "$gf" != none ]; then
-          opt_kind "$gf" "$a"
-          case "$kind" in
-            pat_next) pat_given=1; skipnext=1; continue ;;
-            pat) pat_given=1; continue ;;
-            file_next) pat_given=1; filenext=1; continue ;;
-            file_att) pat_given=1; a=${a#--file=}; [ "${a#-f}" != "$a" ] && a=${a#-f}; check_path "$a"; continue ;;
-            val) skipnext=1; continue ;;
-            opt) continue ;;
-            arg) if [ $pat_given -eq 0 ]; then pat_given=1; continue; fi ;;
+      quiet=0; [ "$gf" = grep ] && grep_is_quiet
+      if [ $quiet -eq 0 ]; then
+        pat_given=0; nextis=""; valopt=""; globs=(); excl=(); pat_arg=""; uncertain=0; rec=0; paths=()
+        for a in ${args[@]+"${args[@]}"}; do
+          case "$nextis" in
+            pat) nextis=""; pat_arg=$a; continue ;;
+            file) nextis=""; exists_dotenv "$a"; check_path "$a"; continue ;;
+            val) nextis=""
+                 case "$valopt" in -g|--glob|--iglob|--include|--exclude|--exclude-dir) ;; *) exists_dotenv "$a" ;; esac
+                 vcheck "$valopt" "$a"; continue ;;
           esac
-        else
-          case "$a" in -*=*) a=${a#*=} ;; -*) continue ;; esac
-        fi
-        [ -n "$a" ] && check_path "$a"
-      done
-      for a in ${globs[@]+"${globs[@]}"}; do expand_glob "$a"; done ;;
+          if [ "$gf" != none ]; then
+            opt_kind "$gf" "$a"
+            case "$kind" in
+              pat_next) pat_given=1; nextis=pat; continue ;;
+              pat) pat_given=1; continue ;;
+              file_next) pat_given=1; nextis=file; continue ;;
+              file_att) pat_given=1; a=${a#--file=}; [ "${a#-f}" != "$a" ] && a=${a#-f}; check_path "$a"; continue ;;
+              val) nextis=val; valopt=$a; continue ;;
+              opt) optcheck "$a"; continue ;;
+              arg) if [ $pat_given -eq 0 ]; then pat_given=1; pat_arg=$a; continue; fi
+                   paths+=("$a") ;;
+            esac
+          else
+            case "$a" in -*=*) a=${a#*=} ;; -*) continue ;; esac
+          fi
+          [ -n "$a" ] && check_path "$a"
+        done
+        [ -n "$pat_arg" ] && [ $uncertain -eq 1 ] && exists_dotenv "$pat_arg"
+        for a in ${globs[@]+"${globs[@]}"}; do expand_glob "$a"; done
+        [ $rec -eq 1 ] && search_dotenv ${paths[@]+"${paths[@]}"}
+      fi ;;
   esac
 
   # git commands that print file contents
@@ -385,29 +560,46 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
         *) sub=${args[$k]}; k=$((k+1)); break ;;
       esac
     done
+    if [ -n "$sub" ]; then
+      rest=("${args[@]:$k}")
+    else
+      rest=()
+    fi
     case "$sub" in
-      diff|show|blame|cat-file|grep|log)
-        patch=1
-        if [ "$sub" = log ]; then
-          patch=0
-          for a in "${args[@]:$k}"; do
-            case "$a" in -p|-u|-U*|--patch*|--unified*|--word-diff*|--color-words*|--cc|-c|-L*) patch=1 ;; esac
-          done
-        fi
-        if [ $patch -eq 1 ]; then
-          for a in "${args[@]:$k}"; do
-            case "$a" in -*:*) ;; -*) continue ;; esac
-            is_dotenv "${a##*:}" && deny_dotenv "${a##*:}"
-          done
-        fi ;;
+      diff|show|blame|cat-file)
+        for a in ${rest[@]+"${rest[@]}"}; do
+          case "$a" in -*:*) ;; -*) continue ;; esac
+          is_dotenv "${a##*:}" && deny_dotenv "${a##*:}"
+        done ;;
+      log)
+        has=0; unsafe=0
+        for a in ${rest[@]+"${rest[@]}"}; do
+          case "$a" in
+            -*) git_log_safe "$a" || unsafe=1
+                case "$a" in *:*) is_dotenv "${a##*:}" && has=1 ;; esac ;;
+            *) is_dotenv "${a##*:}" && has=1 ;;
+          esac
+        done
+        [ $has -eq 1 ] && [ $unsafe -eq 1 ] && deny_dotenv ".env" ;;
+      grep)
+        gp=0; gskip=0
+        for a in ${rest[@]+"${rest[@]}"}; do
+          if [ $gskip -eq 1 ]; then gskip=0; continue; fi
+          case "$a" in
+            -e) gskip=1; gp=1; continue ;;
+            -*) continue ;;
+          esac
+          if [ $gp -eq 0 ]; then gp=1; continue; fi
+          is_dotenv "${a##*:}" && deny_dotenv "${a##*:}"
+        done ;;
     esac
   fi
 
   # commands that print the environment
   case "$c" in
-    printenv) ask_env=1 ;;
-    set) [ "$nargs" -eq 0 ] && ask_env=1 ;;
-    export) if [ "$nargs" -eq 0 ] || has_sub -p; then ask_env=1; fi ;;
+    printenv) envask ;;
+    set) [ "$nargs" -eq 0 ] && envask ;;
+    export) if [ "$nargs" -eq 0 ] || has_sub -p; then envask; fi ;;
     declare|typeset)
       onlyflags=1; assign=0; isfn=0
       for a in ${args[@]+"${args[@]}"}; do
@@ -415,16 +607,16 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
         case "$a" in -*[fF]*) isfn=1 ;; esac
         case "$a" in -*) ;; *) onlyflags=0 ;; esac
       done
-      [ $assign -eq 0 ] && [ $onlyflags -eq 1 ] && [ $isfn -eq 0 ] && ask_env=1 ;;
+      [ $assign -eq 0 ] && [ $onlyflags -eq 1 ] && [ $isfn -eq 0 ] && envask ;;
     ps)
       shopt -u nocasematch
-      for a in ${args[@]+"${args[@]}"}; do case "$a" in -*E*) ask_env=1 ;; esac; done
+      for a in ${args[@]+"${args[@]}"}; do case "$a" in -*E*) envask ;; esac; done
       shopt -s nocasematch
       # BSD style: the first argument is a bundle of letters, e means "show environment"
-      case "${args[0]-}" in -*|*[!a-zA-Z]*) ;; *e*) ask_env=1 ;; esac ;;
+      case "${args[0]-}" in -*|*[!a-zA-Z]*) ;; *e*) envask ;; esac ;;
   esac
   for a in ${ws[@]+"${ws[@]}"}; do
-    case "$a" in */proc/*/environ) ask_env=1 ;; esac
+    case "$a" in */proc/*/environ) envask ;; esac
   done
 done
 
