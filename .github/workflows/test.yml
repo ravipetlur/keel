@@ -1,0 +1,31 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y jq gnome-keyring libsecret-tools dbus-x11
+      - if: runner.os != 'Windows'
+        run: tests/hooks.test.sh
+      - run: tests/secrets.test.sh
+      - if: runner.os == 'Linux'
+        run: dbus-run-session -- bash -c 'printf ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && tests/secrets-backend.test.sh'
+      - if: runner.os == 'macOS'
+        run: |
+          kc="$RUNNER_TEMP/ci.keychain-db"
+          security create-keychain -p ci "$kc"
+          security list-keychains -d user -s "$kc"
+          security default-keychain -d user -s "$kc"
+          security unlock-keychain -p ci "$kc"
+          tests/secrets-backend.test.sh
+      - if: runner.os == 'Windows'
+        run: tests/secrets-backend.test.sh
