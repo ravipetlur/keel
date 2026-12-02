@@ -12,19 +12,29 @@ prompt=$(jq -r '.prompt // empty' 2>/dev/null) || exit 0
 [ -n "$prompt" ] || exit 0
 case "$prompt" in *'#allow-secret'*) exit 0 ;; esac
 
-# kind|regex, first match wins (an Anthropic key also fits the OpenAI shape)
+# kind|regex, first match wins (an Anthropic key also fits the OpenAI shape).
+# Token rows start with a left boundary so a key must not sit inside a longer word or hyphenated phrase.
+# Rows may contain '|' themselves: it works because read's last variable takes the rest of the line.
+# Anthropic and OpenAI candidates must also contain a digit (ordinary hyphenated words have none);
+# a candidate without one is skipped and the scan continues, so a real key later in the prompt still blocks.
 kind=
 while IFS='|' read -r k re; do
-  # the OpenAI regex contains its own '|', so re is everything after the first one
-  if [[ $prompt =~ $re ]]; then kind=$k; break; fi
+  need_digit=
+  case $k in "an Anthropic"*|"an OpenAI"*) need_digit=1 ;; esac
+  rest=$prompt
+  while [[ $rest =~ $re ]]; do
+    m=${BASH_REMATCH[0]}
+    if [ -z "$need_digit" ] || [[ $m =~ [0-9] ]]; then kind=$k; break 2; fi
+    rest=${rest#*"$m"}
+  done
 done <<'PATTERNS'
-an Anthropic API key|sk-ant-[A-Za-z0-9_-]{20,}
-an OpenAI API key|sk-(proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}
-a GitHub token|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}
-an AWS access key|(AKIA|ASIA)[A-Z0-9]{16}
-a Slack token|xox[abprs]-[A-Za-z0-9-]{10,}
-a Stripe key|(sk|rk)_(live|test)_[A-Za-z0-9]{16,}
-a Google API key|AIza[0-9A-Za-z_-]{35}
+an Anthropic API key|(^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}
+an OpenAI API key|(^|[^A-Za-z0-9_-])sk-(proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}
+a GitHub token|(^|[^A-Za-z0-9_-])(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})
+an AWS access key|(^|[^A-Za-z0-9_-])(AKIA|ASIA)[A-Z0-9]{16}
+a Slack token|(^|[^A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}
+a Stripe key|(^|[^A-Za-z0-9_-])(sk|rk)_(live|test)_[A-Za-z0-9]{16,}
+a Google API key|(^|[^A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}
 a private key|-----BEGIN ([A-Z]+ )*PRIVATE KEY-----
 PATTERNS
 [ -n "$kind" ] || exit 0
