@@ -91,7 +91,7 @@ keel-secret import .env
 
 Reads a dotenv file (`KEY=VALUE`, `export` prefixes, quotes, quoted multi-line values, comments), stores each value, adds the names to the manifest, and prints the names it imported. It never changes or deletes the source file. It says you can delete the file only when every entry in it was stored and read back from the store; otherwise it says which entries were skipped, or stops and lists what was already stored. The agent may run `import`, because values go from the file to the store and never through output.
 
-Values are stored as written. A `${DB_USER}` or `$HOME` in an unquoted or double-quoted value is not expanded the way dotenv-expand, Vite or Docker Compose would, so `import` warns about each such line, by line number only. Single-quoted values and `\$` never warn.
+Values are stored as written. A `${DB_USER}` or `$HOME` in an unquoted or double-quoted value is not expanded the way dotenv-expand, Vite or Docker Compose would, so `import` warns about each such line, by line number only. Single-quoted values never warn, and neither does `\$` inside double quotes.
 
 ### run
 
