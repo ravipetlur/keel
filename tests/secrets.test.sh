@@ -181,13 +181,33 @@ for os in macos linux; do
   check_rc "$os: bad name exit 2" "2" "$rc"
   # notes
   capin "$V4" ks "$p" set NOTED --stdin --note $'x\nINJECTED'
-  check "$os: newline note adds no name" "" "$(ks "$p" list 2>&1 | grep '^INJECTED')"
+  check_rc "$os: set NOTED exit" "0" "$rc"
+  cap ks "$p" list
+  check "$os: newline note adds no name" "" "$(printf '%s\n' "$out" | grep '^INJECTED')"
+  check "$os: newline note kept as one line" "^NOTED  set  # x INJECTED$" "$out"
   capin "$V4" ks "$p" set LONGNOTE --stdin --note "$(printf 'n%.0s' $(seq 500))"
-  check_rc "$os: long note under cap" "0" "$([ "$(ks "$p" list | grep '^LONGNOTE' | sed 's/.*# //' | tr -d '\n' | wc -c | tr -d ' ')" -le 120 ]; echo $?)"
+  check_rc "$os: set LONGNOTE exit" "0" "$rc"
+  cap ks "$p" list
+  check "$os: long note capped to exactly 120" "^LONGNOTE  set  # $(printf 'n%.0s' $(seq 120))$" "$out"
   printf 'ESCY  # red\033[31mtext\n' >> "$p/.keel/secrets"
-  ks "$p" list > "$tmp/list.out" 2>&1
-  check "$os: list drops ESC from notes" "^ESCY  missing  # red\[31mtext$" "$(cat "$tmp/list.out")"
-  check "$os: no ESC byte in list" "0" "$(LC_ALL=C grep -c "$(printf '\033')" "$tmp/list.out")"
+  printf 'C1  # a\302\233b\n' >> "$p/.keel/secrets"
+  printf 'BIDI  # a\342\200\256b\n' >> "$p/.keel/secrets"
+  printf 'LAT  # caf\351\n' >> "$p/.keel/secrets"
+  printf 'ODD  # prøj\n' >> "$p/.keel/secrets"
+  ks "$p" list > "$tmp/list.out" 2> "$tmp/list.err"; seen="$seen$(cat "$tmp/list.out" "$tmp/list.err")"
+  check "$os: list replaces ESC in notes" "^ESCY  missing  # red?\[31mtext$" "$(cat "$tmp/list.out")"
+  check "$os: C1 control replaced" "^C1  missing  # a??b$" "$(cat "$tmp/list.out")"
+  check "$os: bidi override replaced" "^BIDI  missing  # a???b$" "$(cat "$tmp/list.out")"
+  check "$os: latin-1 byte replaced" "^LAT  missing  # caf?$" "$(cat "$tmp/list.out")"
+  check "$os: non-ascii letter replaced" "^ODD  missing  # pr??j$" "$(cat "$tmp/list.out")"
+  check "$os: list stderr empty for odd bytes" "" "$(cat "$tmp/list.err")"
+  check "$os: only printable ASCII in list" "0" "$(LC_ALL=C grep -c '[^ -~]' "$tmp/list.out")"
+  # direct writer cannot be used to inject names
+  libeval "$p" 'ks_manifest_add DIRECT "$(printf "x\nWRITER_INJECT")"'
+  check "$os: writer sanitizes note" "" "$(ks "$p" list 2>&1 | grep '^WRITER_INJECT')"
+  check "$os: writer note kept on one line" "^DIRECT  *# x WRITER_INJECT$" "$(cat "$p/.keel/secrets")"
+  cap ks "$p" SENTINELcmd
+  check_rc "$os: unknown command exit 2" "2" "$rc"
   # rm
   cap ks "$p" rm API_KEY
   check "$os: rm" "^removed API_KEY$" "$out"
@@ -233,7 +253,8 @@ unset KEEL_SECRET_OS KEEL_FAKE_STORE
 
 # nothing derived from any value in any output captured above
 leaked=
-for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU"; do
+for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "keel-b64:$(printf '%s' "$V2" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$V3" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$LONGU" | base64 | tr -d '\n')"; do
+  case "$seen" in *"$v"*) leaked=leak ;; esac
   vhex="$(printf '%s' "$v" | od -An -tx1 -v | tr -d ' \n')"
   vb64="$(printf '%s' "$v" | base64 | tr -d '\n')"
   case "$seen" in *"$vhex"*|*"$vb64"*) leaked=leak ;; esac

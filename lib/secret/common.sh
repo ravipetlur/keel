@@ -102,7 +102,8 @@ ks_manifest_names() {
 }
 
 ks_manifest_add() { # name, [note]
-  local file name="$1" note="${2:-}"
+  local file name="$1" note
+  note="$(printf '%s' "${2:-}" | ks_sanitize_note)"
   file="$(ks_manifest_path)"
   ks_manifest_guard
   if [ ! -f "$file" ]; then
@@ -163,9 +164,10 @@ ks_get_all() {
   done
 }
 
-# One sanitizer for manifest notes, on write and on display: no control characters, 120 chars max.
+# One sanitizer for manifest notes, on write and on display. Allowlist: printable ASCII only,
+# anything else becomes "?"; 120 bytes max.
 ks_sanitize_note() { # stdin -> stdout
-  tr '\t\r\n' '   ' | tr -d '\000-\010\013-\037\177' | cut -c1-120 | sed 's/^ *//; s/ *$//'
+  LC_ALL=C tr '\t\r\n' '   ' | LC_ALL=C tr -c ' -~' '?' | LC_ALL=C cut -c1-120 | LC_ALL=C sed 's/^ *//; s/ *$//'
 }
 
 ks_manifest_note() { # name -> the note after '#', if any
