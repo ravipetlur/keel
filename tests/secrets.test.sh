@@ -319,8 +319,10 @@ for os in macos linux windows; do
   check "$os: run passes stdin through" "^in$" "$(cat "$tmp/run.out")"
   rtd="$tmp/rt-$os"
   (cd "$r" && TMPDIR="$rtd" "$ROOT/bin/keel-secret" run --only API_KEY -- true) >/dev/null 2>&1
+  check_rc "$os: run success exit 0" "0" "$?"
   check "$os: run leaves no temp dir after success" "" "$(ls "$rtd")"
   (cd "$r" && TMPDIR="$rtd" "$ROOT/bin/keel-secret" run --only API_KEY -- no-such-command-keel) >/dev/null 2>&1
+  check_rc "$os: run missing command exit 127" "127" "$?"
   check "$os: run leaves no temp dir after 127" "" "$(ls "$rtd")"
   # control bytes (0x1E, 0x1F) inside a value
   V5=$'pre\036LEAKEDPART\037RESTOFSECRETxx'
@@ -334,29 +336,49 @@ for os in macos linux windows; do
   capin xxxxxxxxSHARED12 ks "$r" set OA --stdin
   capin SHARED12yyyyyyyy ks "$r" set OB --stdin
   capin zzzzzzzzzz ks "$r" set OC --stdin
-  runo OA,OB sh -c 'echo "$OA" | cut -c1-8 >/dev/null; echo "xxxxxxxxSHARED12yyyyyyyy"'
+  runo OA,OB sh -c 'echo "xxxxxxxxSHARED12yyyyyyyy"'
   check "$os: run partial overlap masked" '^\[masked:OA\]$' "$out"
   runo OA,OB,OC sh -c 'echo "aa${OA}bb ${OB} ${OC}${OA}${OB}"'
   check "$os: run mixed overlaps and back-to-back" '^aa\[masked:OA\]bb \[masked:OB\] \[masked:OC\]$' "$out"
   # a child that spawns a grandchild; INT and TERM to the whole process group (own group via set -m)
   printf 'echo $$ > "$1"\nsleep 30\n' > "$tmp/gc.sh"
-  for sig in INT TERM; do
+  # grp SIG OUTFILE SCRIPT: run `sh -c SCRIPT` under keel-secret in its own process group, send SIG to
+  # the group once the grandchild is up; result code in $tmp/rrc-$os ("hung" if the group survived).
+  grp() {
     rm -f "$tmp/ready-$os" "$tmp/rrc-$os"
     ( set -m
       ( cd "$r" && TMPDIR="$rtd" exec "$ROOT/bin/keel-secret" run --only API_KEY -- \
-          sh -c 'sh "$1" "$2"; echo after' _ "$tmp/gc.sh" "$tmp/ready-$os" ) >/dev/null 2>&1 &
+          sh -c "$3" _ "$tmp/gc.sh" "$tmp/ready-$os" ) >"$2" 2>&1 &
       rpid=$!
       for _ in $(seq 100); do [ -s "$tmp/ready-$os" ] && break; sleep 0.1; done
-      kill -$sig -- "-$rpid" 2>/dev/null
+      kill -$1 -- "-$rpid" 2>/dev/null
       for _ in $(seq 100); do kill -0 "$rpid" 2>/dev/null || break; sleep 0.1; done
-      wait "$rpid" 2>/dev/null; echo $? > "$tmp/rrc-$os" )
+      if kill -0 "$rpid" 2>/dev/null; then kill -KILL -- "-$rpid" 2>/dev/null; echo hung > "$tmp/rrc-$os"
+      else wait "$rpid" 2>/dev/null; echo $? > "$tmp/rrc-$os"; fi )
     gpid="$(cat "$tmp/ready-$os" 2>/dev/null)"
+  }
+  for sig in INT TERM; do
+    grp $sig "$tmp/grp.out" 'sh "$1" "$2"; echo after'
     check "$os: run $sig test child started" "^[0-9][0-9]*$" "$gpid"
     [ "$sig" = INT ] && want=130 || want=143
     check_rc "$os: run $sig exit code" "$want" "$(cat "$tmp/rrc-$os" 2>/dev/null)"
     kill -0 "$gpid" 2>/dev/null; check_rc "$os: run $sig leaves no grandchild" "1" "$?"
     check "$os: run $sig leaves no temp dir" "" "$(ls "$rtd")"
   done
+  # a child that catches INT and exits 0 keeps its own code
+  grp INT "$tmp/grp.out" 'trap "exit 0" INT; sh "$1" "$2"; exit 5'
+  check_rc "$os: run child catching INT exits 0" "0" "$(cat "$tmp/rrc-$os" 2>/dev/null)"
+  # INT while a background descendant still holds the output: it is drained and masked in full
+  capin "$V1" ks "$r" set API_KEY --stdin
+  grp INT "$tmp/grp.out" '(sleep 2; echo "late $API_KEY") & sh "$1" "$2"'
+  check "$os: run INT drains late output masked" "^late \[masked:API_KEY\]$" "$(cat "$tmp/grp.out")"
+  check "$os: run INT drain prints no masking failure" "" "$(grep 'masking failed' "$tmp/grp.out")"
+  # a reader that closes early is not a masking failure
+  ks "$r" run --only API_KEY -- seq 1 200000 2>"$tmp/h.err" | head -1 >/dev/null
+  hst="${PIPESTATUS[0]}"
+  check "$os: run closed reader prints no masking failure" "" "$(cat "$tmp/h.err")"
+  case "$hst" in 0|141) hst=ok ;; esac
+  check_rc "$os: run closed reader status is not a masking failure" "ok" "$hst"
   # a failing masker is reported, not hidden
   mk="$tmp/mk-$os"; mkdir -p "$mk/bin" "$mk/lib"; cp "$ROOT/bin/keel-secret" "$mk/bin/"; cp -R "$ROOT/lib/secret" "$mk/lib/"; rm "$mk/lib/secret/mask.awk"
   cap bash -c 'cd "$1" && "$2" run --only API_KEY -- true' _ "$r" "$mk/bin/keel-secret"
