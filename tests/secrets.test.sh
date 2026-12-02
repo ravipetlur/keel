@@ -420,7 +420,56 @@ for n in G1 G2; do capin "SENTINELwin-$n" ks "$tmp/b-windows" set "$n" --stdin; 
 rm -f "$KEEL_FAKE_STORE/calls"
 check "windows: get_all values" "A:1:SENTINELwin-G1|B:1:SENTINELwin-G2|C:0:|" "$(EXPECT= libeval "$tmp/b-windows" 'ks_load_backend; ks_get_all "$(ks_account G1)" "$(ks_account G2)" "$(ks_account G3)"; echo "A:${KS_HAS[0]}:${KS_VAL[0]}|B:${KS_HAS[1]}:${KS_VAL[1]}|C:${KS_HAS[2]}:${KS_VAL[2]}|"')"
 check "windows: get_all is one call" "^1$" "$(wc -l < "$KEEL_FAKE_STORE/calls" | tr -d ' ')"
-unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
+
+# interactive set via native dialogs (stdin from /dev/null: no TTY)
+for os in macos linux windows; do
+  export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/dstore-$os"
+  rm -rf "$KEEL_FAKE_STORE"
+  git init -q "$tmp/d-$os"; p="$tmp/d-$os"
+  dks() { env -u SSH_CONNECTION DISPLAY=:99 "$@"; }
+  out="$(cd "$p" && dks KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set API_KEY --why "Stripe checkout" </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+  check_rc "dialog $os: value stored exit" "0" "$rc"
+  check "dialog $os: value stored" "stored API_KEY" "$out"
+  check "dialog $os: round trip exact" "same" "$(rt "$p" API_KEY "$V1")"
+  check "dialog $os: manifest gets name" "^API_KEY$" "$(cat "$p/.keel/secrets")"
+  dt="$(cat "$KEEL_FAKE_STORE/dialog-text")"
+  check "dialog $os: text names the secret" "keel needs API_KEY for d-$os\\." "$dt"
+  check "dialog $os: text has why" "Why: Stripe checkout" "$dt"
+  check "dialog $os: text promises privacy" "never shown to the AI" "$dt"
+  out="$(cd "$p" && dks KEEL_FAKE_DIALOG="value:abc" "$ROOT/bin/keel-secret" set SHORT </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+  check "dialog $os: short warns" "shorter than 8" "$out"
+  out="$(cd "$p" && dks KEEL_FAKE_DIALOG="value:" "$ROOT/bin/keel-secret" set EMPTYD </dev/null 2>&1)"; rc=$?
+  check_rc "dialog $os: empty refused" "1" "$rc"
+  out="$(cd "$p" && dks KEEL_FAKE_DIALOG="value:$V2" "$ROOT/bin/keel-secret" set UNI --why $'bad\nwhy\033[31m' </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+  check_rc "dialog $os: odd why still stores" "0" "$rc"
+  check "dialog $os: why sanitized to one line" "Why: bad why.\[31m" "$(cat "$KEEL_FAKE_STORE/dialog-text" | tr '\n' ' ' | sed 's/Why: bad/Why: bad/')"
+  check "dialog $os: odd value round trip" "same" "$(rt "$p" UNI "$V2")"
+  modes="cancel:cancelled sandbox:sandbox timeout:timeout headless:headless"
+  for m in $modes; do
+    mode="${m%%:*}"; reason="${m#*:}"
+    # the ask line and zenity have no sandbox answer
+    case "$os:$mode" in windows:sandbox|linux:sandbox) continue ;; esac
+    out="$(cd "$p" && dks KEEL_FAKE_DIALOG="$mode" "$ROOT/bin/keel-secret" set NOPE --why "x" </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+    check_rc "dialog $os: $mode exit 3" "3" "$rc"
+    check "dialog $os: $mode machine line" "^keel-secret: needs-developer: $reason$" "$(printf '%s\n' "$out" | sed -n 1p)"
+    check "dialog $os: $mode gives the command" "keel-secret set NOPE" "$out"
+    check "dialog $os: $mode stores nothing" "" "$(grep '^NOPE' "$p/.keel/secrets" 2>/dev/null)"
+  done
+done
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/dstore-macos"
+rm -f "$KEEL_FAKE_STORE/dialog-calls"
+out="$(cd "$tmp/d-macos" && SSH_CONNECTION=x KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set SSHY </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "dialog macos: ssh exit 3" "3" "$rc"
+check "dialog macos: ssh is headless" "^keel-secret: needs-developer: headless$" "$(printf '%s\n' "$out" | sed -n 1p)"
+check "dialog macos: ssh never calls the fake" "" "$(cat "$KEEL_FAKE_STORE/dialog-calls" 2>/dev/null)"
+export KEEL_SECRET_OS=linux KEEL_FAKE_STORE="$tmp/dstore-linux"
+out="$(cd "$tmp/d-linux" && env -u DISPLAY -u WAYLAND_DISPLAY KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set NODISP </dev/null 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "dialog linux: no display exit 3" "3" "$rc"
+check "dialog linux: no display is headless" "^keel-secret: needs-developer: headless$" "$(printf '%s\n' "$out" | sed -n 1p)"
+export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/dstore-windows" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+out="$(cd "$tmp/d-windows" && KEEL_FAKE_DIALOG=cancel "$ROOT/bin/keel-secret" set API_KEY extra </dev/null 2>&1)"; rc=$?
+check_rc "dialog: stray argument exit 2" "2" "$rc"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL KEEL_FAKE_DIALOG
 
 # nothing derived from any value in any output captured above
 leaked=

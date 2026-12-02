@@ -20,6 +20,15 @@ while IFS="$TAB" read -r op acct a b; do
     del) [ "${KEEL_FAKE_PS_MODE:-}" = del-failed ] && { echo 'err delete-failed-5'; continue; }
          if [ -f "$f" ]; then rm -f "$f" "$f.label"; echo ok; else echo missing; fi ;;
     has) if [ -f "$f" ]; then echo yes; else echo no; fi ;;
+    ask) # acct = base64 of the prompt text; KEEL_FAKE_DIALOG: value:TEXT | cancel | timeout | headless
+         printf '%s' "$acct" | base64 "$d" > "$store/dialog-text"
+         m="${KEEL_FAKE_DIALOG:-cancel}"
+         case "$m" in
+           value:*) echo "val $(printf '%s' "${m#value:}" | base64 | tr -d '\n')" ;;
+           cancel) echo cancelled ;;
+           timeout) echo timeout ;;
+           *) echo headless ;;
+         esac ;;
     *) echo 'err unknown-op' ;;
   esac
 done

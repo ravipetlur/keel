@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Test fake for macOS osascript (script on stdin, prompt text as the argument after "-").
+# KEEL_FAKE_DIALOG: value:TEXT | cancel | sandbox | timeout | headless. Logs the prompt text.
+set -u
+store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
+mkdir -p "$store"
+cat >/dev/null
+[ "${1:-}" = "-" ] && printf '%s' "${2:-}" > "$store/dialog-text"
+echo "call osascript" >> "$store/dialog-calls"
+m="${KEEL_FAKE_DIALOG:-cancel}"
+case "$m" in
+  value:*) printf '%s\n' "${m#value:}" ;;
+  cancel) echo "execution error: User canceled. (-128)" >&2; exit 1 ;;
+  timeout) echo "execution error: gave up (-1712)" >&2; exit 1 ;;
+  headless) echo "execution error: No user interaction allowed. (-1713)" >&2; exit 1 ;;
+  sandbox) echo "execution error: Not authorized to send Apple events to System Events. (-1743)" >&2; exit 1 ;;
+  *) echo "execution error: weird (-1)" >&2; exit 1 ;;
+esac

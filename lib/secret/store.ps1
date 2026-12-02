@@ -6,6 +6,8 @@
 #   get ACCOUNT                     -> val VALUE_B64 | missing
 #   del ACCOUNT                     -> ok | missing
 #   has ACCOUNT                     -> yes | no
+#   ask PROMPT_B64                  -> val VALUE_B64 | cancelled | timeout | headless
+#     (a password dialog; compiled only when an ask arrives; the value stays inside C#)
 # Credentials are generic, persisted per machine, target "keel:<account>". Error text never
 # includes request contents.
 $ErrorActionPreference = 'Stop'
@@ -134,11 +136,100 @@ $out = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
 $out.NewLine = "`n"
 $out.AutoFlush = $true
 
-# All request handling is inside [KeelStore]::Handle so no value passes through a PowerShell
-# function parameter (module logging would record those). Under -File with redirected stdin the
-# host delivers the lines as pipeline input, so read $input then; otherwise read the console.
+# The password dialog is compiled on the first ask only, so put/get/del/has stay fast. It needs
+# WinForms, which is why it is a separate Add-Type. Windows PowerShell's Add-Type treats compiler
+# warnings as errors, so this C# (language version 5) must compile without any.
+$script:dialogReady = $null
+function Initialize-KeelDialog {
+  if ($null -ne $script:dialogReady) { return }
+  try {
+    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+public static class KeelDialog {
+  // One "ask PROMPT_B64" line in, one response line out:
+  //   val <base64 of UTF-8> | cancelled | timeout | headless
+  // The typed value exists only in this method; it never goes through PowerShell.
+  public static string Ask(string line) {
+    try {
+      if (!Environment.UserInteractive) return "headless";
+      string[] f = line.TrimEnd('\r').Split('\t');
+      string prompt = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(f[1]));
+      bool timedOut = false;
+      Application.EnableVisualStyles();
+      using (Form form = new Form())
+      using (Label label = new Label())
+      using (TextBox box = new TextBox())
+      using (Button ok = new Button())
+      using (Button cancel = new Button())
+      using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer()) {
+        form.Text = "keel";
+        form.FormBorderStyle = FormBorderStyle.FixedDialog;
+        form.StartPosition = FormStartPosition.CenterScreen;
+        form.MinimizeBox = false;
+        form.MaximizeBox = false;
+        form.ShowInTaskbar = true;
+        form.TopMost = true;
+        form.ClientSize = new Size(420, 210);
+        label.Text = prompt.Replace("\r\n", "\n").Replace("\n", "\r\n");
+        label.AutoSize = false;
+        label.SetBounds(12, 12, 396, 110);
+        box.UseSystemPasswordChar = true;
+        box.SetBounds(12, 130, 396, 24);
+        ok.Text = "OK";
+        ok.DialogResult = DialogResult.OK;
+        ok.SetBounds(240, 168, 80, 28);
+        cancel.Text = "Cancel";
+        cancel.DialogResult = DialogResult.Cancel;
+        cancel.SetBounds(328, 168, 80, 28);
+        form.Controls.Add(label);
+        form.Controls.Add(box);
+        form.Controls.Add(ok);
+        form.Controls.Add(cancel);
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+        timer.Interval = 300000;
+        timer.Tick += delegate { timedOut = true; timer.Stop(); form.Close(); };
+        form.Shown += delegate { form.Activate(); box.Focus(); timer.Start(); };
+        DialogResult r = form.ShowDialog();
+        if (r == DialogResult.OK) {
+          byte[] bytes = System.Text.Encoding.UTF8.GetBytes(box.Text);
+          string resp = "val " + Convert.ToBase64String(bytes);
+          Array.Clear(bytes, 0, bytes.Length);
+          box.Text = "";
+          return resp;
+        }
+        return timedOut ? "timeout" : "cancelled";
+      }
+    } catch (Exception) {
+      return "headless";
+    }
+  }
+}
+'@ | Out-Null
+    $script:dialogReady = $true
+  } catch {
+    $script:dialogReady = $false
+  }
+}
+
+# All request handling is inside [KeelStore]::Handle / [KeelDialog]::Ask so no value passes through
+# a PowerShell function parameter (module logging would record those). Under -File with redirected
+# stdin the host delivers the lines as pipeline input, so read $input then; else read the console.
+# The only thing PowerShell does with a line is a StartsWith test for the ask prefix.
 if ($MyInvocation.ExpectingInput) {
-  foreach ($line in $input) { $out.WriteLine([KeelStore]::Handle([string]$line)) }
+  foreach ($line in $input) {
+    if (([string]$line).StartsWith("ask`t")) {
+      Initialize-KeelDialog
+      if ($script:dialogReady) { $out.WriteLine([KeelDialog]::Ask([string]$line)) } else { $out.WriteLine("headless") }
+    } else { $out.WriteLine([KeelStore]::Handle([string]$line)) }
+  }
 } else {
-  while ($null -ne ($line = [Console]::In.ReadLine())) { $out.WriteLine([KeelStore]::Handle($line)) }
+  while ($null -ne ($line = [Console]::In.ReadLine())) {
+    if ($line.StartsWith("ask`t")) {
+      Initialize-KeelDialog
+      if ($script:dialogReady) { $out.WriteLine([KeelDialog]::Ask($line)) } else { $out.WriteLine("headless") }
+    } else { $out.WriteLine([KeelStore]::Handle($line)) }
+  }
 }
