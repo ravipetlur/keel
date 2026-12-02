@@ -1,6 +1,6 @@
 # Hooks
 
-Skills are instructions the model can drift from. Hooks are scripts that run every time, so keel uses them for the rules that matter most. There are four.
+Skills are instructions the model can drift from. Hooks are scripts that run every time, so keel uses them for the rules that matter most. There are six.
 
 ## careful
 
@@ -65,9 +65,33 @@ The dispatch gate and the Stop check arm only after the hook has seen one write 
 
 The whole design is in [How keel tracks agent work](tracking.md).
 
+## secrets-guard
+
+**Runs:** before every Bash command, Read and Grep, in every session. It needs no keel task.
+
+| Denied | Asks you first |
+|---|---|
+| Reading a dotenv file (`.env`, `.env.*`, `*.env`, except `.example`, `.sample`, `.template`, `.dist`, `.defaults`) | Printing the environment: bare `env` or `printenv`, `export -p`, `declare -x`, bare `set`, `ps e`, `/proc/*/environ` |
+| A recursive search that would reach a dotenv file, unless an exclude covers it | |
+| Reading a stored value directly: `security find-generic-password … -w`, `secret-tool lookup`, PowerShell reading a `keel:` credential | |
+
+The environment-dump prompts run only in a repo that has a `.keel/secrets` manifest. The denials run everywhere. A denial points to `keel-secret import` and `keel-secret run`.
+
+This is string matching, like `careful`. It catches accidents and is not a security boundary. What it misses is listed in [Secrets](secrets.md#known-limits).
+
+## secrets-paste
+
+**Runs:** when you send a message, in every session. It needs no keel task.
+
+It blocks a message that contains a well-known key format: Anthropic, OpenAI, GitHub, AWS, Slack, Stripe, Google, or a private key block. The block message names the kind of key, never the key, and says how to store it with `keel-secret set`. Add `#allow-secret` anywhere in the message to send it anyway.
+
+Claude Code may already have saved the message to local history, so rotate a live key.
+
 ## Turning them off
 
 The hooks come with the plugin. To turn all of them off, disable the plugin with `/plugin`. gate-guard, evidence-stop and track are already quiet whenever no keel task is open. To end a task early, delete `.work/current`.
+
+To turn off secrets-guard and secrets-paste together, set `KEEL_SECRETS=off`.
 
 For track alone, set `KEEL_TRACK=off` (no logging at all) or `KEEL_TRACK_GATE=off` (it keeps logging but never refuses or blocks) in the `env` block of your Claude Code settings.
 

@@ -13,6 +13,8 @@ keel is a small set of Markdown files and shell scripts. Changing it means editi
 | The brief, shape or PR layout | `skills/frame/brief.md`, `skills/shape/shape.md`, `skills/ship/PR.md` |
 | What gets blocked or asked about | `hooks/careful.sh` |
 | What counts as weakening a gate | the `patterns` list in `hooks/gate-guard.sh` |
+| What the secrets guard denies or asks about | `hooks/secrets-guard.sh` |
+| Which key formats the paste hook blocks | the pattern list at the end of `hooks/secrets-paste.sh` |
 | Which events are logged, what the dispatch gate and Stop check require | `hooks/track.sh` (its `SYNC` list names the events that must reach the tracker) |
 | Lease length and claim rules | sections 4 and 5 of `skills/track/SKILL.md` |
 
