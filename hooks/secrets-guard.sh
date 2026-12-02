@@ -151,6 +151,8 @@ pm=$'\021'                   # segment whose stdin is a pipe
 sb=$'\020'                   # stands for a command substitution inside a word
 st=$'\023'                   # stands for $(git rev-parse --show-toplevel) inside a word
 ic=$'\022'                   # marks an rg --iglob value (compared case-insensitively)
+qs=$'\024'                   # a space inside quotes (or escaped): it stays in its word
+qt=$'\025'                   # a tab inside quotes (or escaped)
 
 
 globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=(); gci=0
@@ -748,7 +750,8 @@ scan() {
 # One linear awk pass over the whole command, quote-aware. A context stack tracks '..', "..",
 # $( ) (a new command context even inside "..."), backticks and $(( )). Inside quotes, operators
 # and newlines become inert placeholder bytes, so a quoted string stays one argument and never
-# starts a new segment. Outside quotes, ; & | ( ) backticks and newlines split the command into
+# starts a new segment; so do its spaces and tabs (\024, \025), so a quoted "my app" stays one word.
+# Outside quotes, ; & | ( ) backticks and newlines split the command into
 # one segment per line (redirections like 2>&1 and &> stay whole). Quotes are removed.
 # Heredoc bodies are dropped when every command that could receive them only stores or
 # transforms text; otherwise they are scanned (python/node bodies are marked so env asks skip them).
@@ -756,6 +759,7 @@ segs=$(printf '%s\n' "$cmd" | awk -v q="'" '
 BEGIN {
   PH[";"] = "\001"; PH["&"] = "\002"; PH["|"] = "\003"; PH["("] = "\004"
   PH[")"] = "\005"; PH["<"] = "\006"; PH[">"] = "\007"; PH["`"] = "\010"
+  PH[" "] = "\024"; PH["\t"] = "\025"
   SAFE = " cat tee git gh wc sort head tail grep egrep fgrep rg base64 jq yq tr cut uniq column fold nl "
   SHELLS = " sh bash zsh dash ksh fish "
   sp = 1; stk[1] = "N"; nd_end = 0; bd_start = 0; bd_end = 0
@@ -964,10 +968,10 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   while [ $j -lt $n ]; do
     w=${words[$j]}
     case "$w" in
-      '<') t=${words[$((j+1))]-}; j=$((j+2)); stdin_from "$t"; is_dotenv "$t" && redir=$t; continue ;;
+      '<') t=${words[$((j+1))]-}; t=${t//"$qs"/ }; j=$((j+2)); stdin_from "$t"; is_dotenv "$t" && redir=$t; continue ;;
       '<<'*) sin=1; ws+=("$w") ;;
       '<'\(*) ws+=("$w") ;;
-      '<'*) t=${w#<}; stdin_from "$t"; is_dotenv "$t" && redir=$t ;;
+      '<'*) t=${w#<}; t=${t//"$qs"/ }; stdin_from "$t"; is_dotenv "$t" && redir=$t ;;
       '>'*|'&>'*|[0-9]'>'*|[0-9][0-9]'>'*)
         r=${w#*>}; r=${r#>}; r=${r#|}
         [ -z "$r" ] && j=$((j+1)) ;;
@@ -1010,6 +1014,12 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   c=${ws[$i]##*/}
   args=("${ws[@]:$((i+1))}")
   nargs=${#args[@]}
+  # Readers and git look at their arguments as paths: give them back their quoted spaces and tabs.
+  case "$seg" in *"$qs"*|*"$qt"*)
+    case "$readers git " in *" $c "*)
+      k=0; while [ $k -lt $nargs ]; do args[$k]=${args[$k]//"$qs"/ }; args[$k]=${args[$k]//"$qt"/$'\t'}; k=$((k+1)); done ;;
+    esac ;;
+  esac
 
   # sh -c "script": scan the script as a command
   case "$c" in
@@ -1025,7 +1035,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
           amp='&'; bt='`'
           sc=${sc//$'\001'/;}; sc=${sc//$'\002'/"$amp"}; sc=${sc//$'\003'/|}; sc=${sc//$'\004'/(}
           sc=${sc//$'\005'/)}; sc=${sc//$'\006'/<}; sc=${sc//$'\007'/>}; sc=${sc//$'\010'/"$bt"}
-          sc=${sc//$'\016'/$nl}
+          sc=${sc//$'\016'/$nl}; sc=${sc//"$qs"/ }; sc=${sc//"$qt"/$'\t'}
           sub_out=$(ask_env=0; SCAN_DEPTH=$((SCAN_DEPTH+1)); scan "$sc"; finish)
           if [ -n "$sub_out" ]; then
             case "$sub_out" in

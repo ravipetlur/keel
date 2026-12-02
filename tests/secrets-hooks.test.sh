@@ -960,5 +960,18 @@ check "guard: Grep content, [!.env* !*.env] leave cfg/prod.env out" ''         "
 check "guard: Grep files_with_matches, [!*.env] passes"                 ''      "$(guard_grepm '' '!*.env' '' '' "$gd_cfg")"
 check "guard: Grep content, [!*.ts] still reads cfg/prod.env"         '"deny"'  "$(guard_grepm '' '!*.ts' content '' "$gd_cfg")"
 
+# Follow-up F6: a quoted search root with a space is one root
+gd_sp="$tmp/guard-sp"; mkdir -p "$gd_sp/my app" "$gd_sp/my docs"; git -C "$gd_sp" init -q
+printf 'K=1\n' > "$gd_sp/my app/.env"; printf 'K=1\n' > "$gd_sp/my app/config.env"; printf 'x\n' > "$gd_sp/my docs/a.md"
+for c in 'grep -rn API_KEY "my app"' "grep -rn API_KEY 'my app'" 'grep -rn API_KEY my\ app' 'rg API_KEY "my app"' 'grep -rn KEY "my app"/'; do
+  check "guard: quoted root with a space is read [$c]" '"deny"' "$(guard_bash "$c" "$gd_sp")"
+done
+check "guard: quoted root with a space names the file" 'my app/' "$(guard_bash 'grep -rn API_KEY "my app"' "$gd_sp")"
+for c in 'grep -rn API_KEY "my docs"' 'rg API_KEY "my docs"' 'cat "my .env notes.txt"' 'grep -n KEY "a .env b"'; do
+  check "guard: quoted words with a space pass [$c]" '' "$(guard_bash "$c" "$gd_sp")"
+done
+check "guard: FOO=\"a b\" cat .env is still cat"  '"deny"' "$(guard_bash 'FOO="a b" cat .env' "$gd_sp")"
+check "guard: bash -c \"cat '.env'\" still denied" '"deny"' "$(guard_bash "bash -c \"cat '.env'\"" "$gd_sp")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]
