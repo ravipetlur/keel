@@ -2,9 +2,22 @@
 # Tests for bin/keel-secret and lib/secret/*. Usage: tests/secrets.test.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-pass=0; fail=0
+pass=0; fail=0; skipped=0
+
+# Windows (Git Bash): POSIX-only behavior is skipped visibly, never dropped silently.
+win=0
+case "$(uname -s)" in MINGW*|MSYS*) win=1; export MSYS=winsymlinks:nativestrict ;; esac
+skipwhy=
+skip_begin() { skipwhy="$1"; }   # every check until skip_end is counted as skipped
+skip_end() { skipwhy=; }
+skip_if_win() { [ "$win" = 1 ] && skip_begin "$1"; return 0; }
+skip_line() { skipped=$((skipped+1)); printf 'skip %s (%s)\n' "$1" "$skipwhy"; }
+np() { if [ "$win" = 1 ]; then cygpath -m "$1"; else printf '%s' "$1"; fi; }   # compare paths in one form
+# mkdir + git init through cd, so MSYS never rewrites an odd path argument
+ginit() { mkdir -p "$1" && (cd "$1" && git init -q .); }
 
 check() { # name, expected substring ("" = no output), actual
+  if [ -n "$skipwhy" ]; then skip_line "$1"; return 0; fi
   if { [ -z "$2" ] && [ -z "$3" ]; } || { [ -n "$2" ] && printf '%s' "$3" | grep -q -- "$2"; }; then
     pass=$((pass+1))
   else
@@ -13,12 +26,18 @@ check() { # name, expected substring ("" = no output), actual
 }
 
 check_rc() { # name, expected exit code, actual (exact match)
+  if [ -n "$skipwhy" ]; then skip_line "$1"; return 0; fi
   if [ "$2" = "$3" ]; then pass=$((pass+1))
   else fail=$((fail+1)); printf 'FAIL %s\n  expected exit: %s\n  actual exit:   %s\n' "$1" "$2" "$3"; fi
 }
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/keel-secrets.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+
+# Can this machine make real symlinks? (Windows needs Developer Mode or admin.)
+symok=1
+ln -s "$ROOT" "$tmp/.symprobe" 2>/dev/null; [ -L "$tmp/.symprobe" ] || symok=0
+skip_if_nosym() { [ "$symok" = 1 ] || skip_begin "symlinks unavailable here"; return 0; }
 
 ks() { (cd "$1" && shift && "$ROOT/bin/keel-secret" "$@"); }
 lib() { (cd "$1" && shift && KS_HOME="$ROOT" bash -c '. "$KS_HOME/lib/secret/common.sh"; "$@"' _ "$@"); }
@@ -43,7 +62,7 @@ id="$(lib "$tmp/proj" ks_project_id)"
 check "core: id created" '^[0-9a-f]\{16\}$' "$id"
 common="$(git -C "$tmp/proj" rev-parse --git-common-dir)"; case "$common" in /*) ;; *) common="$tmp/proj/$common";; esac
 if [ "$(uname -s)" = Darwin ]; then mode="$(stat -f %Lp "$common/keel-project-id")"; else mode="$(stat -c %a "$common/keel-project-id")"; fi
-check "core: id file mode 600" "^600$" "$mode"
+skip_if_win "POSIX-only"; check "core: id file mode 600" "^600$" "$mode"; skip_end
 check "core: id same from subdir" "$id" "$(lib "$tmp/proj/sub/dir" ks_project_id)"
 git -C "$tmp/proj" worktree add -q "$tmp/wt" -b wt-branch >/dev/null 2>&1
 check "core: id same from worktree" "$id" "$(lib "$tmp/wt" ks_project_id)"
@@ -57,7 +76,7 @@ check "core: outside git" '^path-[0-9a-f]\{16\}$' "$p1"
 check "core: outside git stable" "$p1" "$(lib "$tmp/plain" ks_project_id)"
 check "core: label" "proj" "$(lib "$tmp/proj/sub" ks_project_label)"
 check "core: account" "$id/API_KEY" "$(lib "$tmp/proj" ks_account API_KEY)"
-proot="$(cd "$tmp/proj" && pwd -P)"; wroot="$(cd "$tmp/wt" && pwd -P)"
+proot="$(np "$(cd "$tmp/proj" && pwd -P)")"; wroot="$(np "$(cd "$tmp/wt" && pwd -P)")"
 check "core: root" "^$proot$" "$(lib "$tmp/proj" ks_root)"
 check "core: root from subdir" "^$proot$" "$(lib "$tmp/proj/sub/dir" ks_root)"
 check "core: manifest path" "^$proot/.keel/secrets$" "$(lib "$tmp/proj" ks_manifest_path)"
@@ -68,17 +87,20 @@ check "core: worktree shares id, differs in root" "$id" "$(lib "$tmp/wt" ks_proj
 check "core: self" "/bin/keel-secret" "$(lib "$tmp/proj" ks_self)"
 check "core: dev cmd" "^cd $proot && .*/bin/keel-secret set A$" "$(lib "$tmp/proj" ks_dev_cmd set A)"
 # dev command survives odd folder names and args when pasted into a shell
-odd="$tmp/o'dd proj"; git init -q "$odd"
+odd="$tmp/o'dd proj"; ginit "$odd"
 mkdir -p "$tmp/stub/bin"; printf '#!/bin/sh\nprintf "%%s" "$(pwd -P)"; for a in "$@"; do printf "|%%s" "$a"; done; echo\n' > "$tmp/stub/bin/keel-secret"; chmod 755 "$tmp/stub/bin/keel-secret"
-oddroot="$(cd "$odd" && pwd -P)"
+oddroot="$(np "$(cd "$odd" && pwd -P)")"
 cmd="$(cd "$odd" && KS_HOME="$tmp/stub" bash -c '. "$1/lib/secret/common.sh"; ks_dev_cmd set "A'"'"'B" "x y"' _ "$ROOT")"
-check "core: dev cmd quoting round trip" "^$oddroot|set|A'B|x y$" "$(cd "$tmp" && bash -c "$cmd")"
+got="$(cd "$tmp" && bash -c "$cmd")"; got="$(np "${got%%|*}")|${got#*|}"
+check "core: dev cmd quoting round trip" "^$oddroot|set|A'B|x y$" "$got"
 
 # symlinked id file
+skip_if_nosym
 git init -q "$tmp/sym"; : > "$tmp/target"
 ln -s "$tmp/target" "$tmp/sym/.git/keel-project-id"
 lib "$tmp/sym" ks_project_id >/dev/null 2>&1; check_rc "core: symlinked id file refused" "1" "$?"
 check "core: symlink target untouched" "" "$(cat "$tmp/target")"
+skip_end
 
 # OS detection and exit helpers
 check "core: os override" "linux" "$(KEEL_SECRET_OS=linux lib "$tmp/proj" ks_os)"
@@ -116,6 +138,7 @@ git init -q "$tmp/nonl"; mkdir -p "$tmp/nonl/.keel"; printf 'LAST' > "$tmp/nonl/
 lib "$tmp/nonl" ks_manifest_add NEW
 check "core: manifest add after no trailing newline" "LAST NEW" "$(lib "$tmp/nonl" ks_manifest_names | tr '\n' ' ' | sed 's/ $//')"
 # symlinked .keel or .keel/secrets is refused for read and write
+skip_if_nosym
 git init -q "$tmp/lk1"; : > "$tmp/lk-target"; mkdir -p "$tmp/lk-dir"; ln -s "$tmp/lk-dir" "$tmp/lk1/.keel"
 lib "$tmp/lk1" ks_manifest_add X >/dev/null 2>&1; check_rc "core: symlinked .keel add refused" "1" "$?"
 lib "$tmp/lk1" ks_manifest_names >/dev/null 2>&1; check_rc "core: symlinked .keel read refused" "1" "$?"
@@ -125,6 +148,7 @@ lib "$tmp/lk2" ks_manifest_add X >/dev/null 2>&1; check_rc "core: symlinked secr
 lib "$tmp/lk2" ks_manifest_names >/dev/null 2>&1; check_rc "core: symlinked secrets read refused" "1" "$?"
 check "core: symlinked secrets message" "is a symbolic link; refusing" "$(lib "$tmp/lk2" ks_manifest_names 2>&1)"
 check "core: symlinked secrets target untouched" "" "$(cat "$tmp/lk-target")"
+skip_end
 
 # symlinked invocation resolves the plugin root
 ln -s "$ROOT/bin/keel-secret" "$tmp/shim"
@@ -225,11 +249,14 @@ for os in macos linux windows; do
   cap ks "$p" rm DELME
   check "$os: rm after failed delete works" "^removed DELME$" "$out"
   # a refused manifest makes list fail
+  skip_if_nosym
   git init -q "$tmp/lk-$os"; mkdir -p "$tmp/lk-$os/.keel"; : > "$tmp/lk-t-$os"; ln -s "$tmp/lk-t-$os" "$tmp/lk-$os/.keel/secrets"
   cap ks "$tmp/lk-$os" list
   check_rc "$os: list with symlinked manifest exits 1" "1" "$rc"
+  skip_end
   # odd folder name
-  odd="$tmp/my \"odd\" prøj-$os"; git init -q "$odd"
+  dq='"'; [ "$win" = 1 ] && dq=   # NTFS forbids a double quote in a folder name; the rest of the oddness stays
+  odd="$tmp/my ${dq}odd${dq} prøj-$os"; ginit "$odd"
   capin "$V1" ks "$odd" set API_KEY --stdin
   check_rc "$os: odd folder name" "0" "$rc"
   if [ "$os" = macos ]; then
@@ -238,16 +265,20 @@ for os in macos linux windows; do
   fi
   if [ "$os" = windows ]; then
     oddkey="$(printf 'keel:%s' "$(libeval "$odd" 'ks_account API_KEY')" | od -An -tx1 -v | tr -d ' \n')"
-    check "$os: odd folder label stored" "^keel: API_KEY (my \"odd\" prøj-$os)$" "$(cat "$KEEL_FAKE_STORE/$oddkey.cred.label")"
+    check "$os: odd folder label stored" "^keel: API_KEY (my ${dq}odd${dq} prøj-$os)$" "$(cat "$KEEL_FAKE_STORE/$oddkey.cred.label")"
     check "$os: helper invoked with the fixed flags" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File .*store.ps1$" "$(tail -n 1 "$KEEL_FAKE_STORE/calls")"
     printf 'L1\nL2\nL3\n' >> "$p/.keel/secrets"; : > "$KEEL_FAKE_STORE/calls"
     cap ks "$p" list
     check "$os: list is one PowerShell call" "^1$" "$(wc -l < "$KEEL_FAKE_STORE/calls" | tr -d ' ')"
+    # A 250-char folder is longer than Windows' MAX_PATH once the temp dir is added; the fake-store
+    # version of this check runs on the macOS and Linux jobs.
+    skip_if_win "folder path would exceed MAX_PATH"
     longd="$tmp/$(printf 'd%.0s' $(seq 250))"; git init -q "$longd"
     capin "$V4" ks "$longd" set API_KEY --stdin
     check_rc "$os: 250-char folder name stores" "0" "$rc"
     longkey="$(printf 'keel:%s' "$(libeval "$longd" 'ks_account API_KEY')" | od -An -tx1 -v | tr -d ' \n')"
     check "$os: label capped at 256" "^256$" "$(wc -c < "$KEEL_FAKE_STORE/$longkey.cred.label" | tr -d ' ')"
+    skip_end
     for mode in silent verify-failed exception; do
       capin "$V1" env KEEL_FAKE_PS_MODE=$mode bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
       check_rc "$os: helper $mode exits 1" "1" "$rc"
@@ -404,27 +435,37 @@ check "macos: failed write not reported stored" "" "$(printf '%s' "$out" | grep 
 check "macos: failed write keeps old value" "same" "$(rt "$odd" API_KEY "$V1")"
 
 # macos: a value too long for one `security -i` line (4095 bytes) is refused, never truncated
-long="$(head -c 3000 /dev/zero | tr '\0' 'a')"
+long="SENTINEL$(head -c 3000 /dev/zero | tr '\0' 'a')"
 capin "$long" bash -c 'cd "$1" && "$2" set LONGNAME --stdin' _ "$odd" "$ROOT/bin/keel-secret"
 check_rc "macos: over-long set exits 1" "1" "$rc"
-check "macos: over-long message" "^keel-secret: LONGNAME is too long for the macOS Keychain (about [0-9]* bytes max for this name, less for non-ASCII; the value was not stored)$" "$out"
+check "macos: over-long message" "^keel-secret: LONGNAME is too long for the macOS Keychain (about [0-9]* bytes max for this name, or about [0-9]* for non-ASCII; the value was not stored)$" "$out"
 check "macos: over-long leaves no item" "" "$(libeval "$odd" 'ks_load_backend; be_has "$(ks_account LONGNAME)" && echo has')"
 capin "$long" bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
 check_rc "macos: over-long over existing exits 1" "1" "$rc"
 check "macos: over-long keeps old value" "same" "$(rt "$odd" API_KEY "$V1")"
 maxn="$(printf '%s' "$out" | sed -n 's/.*about \([0-9]*\) bytes.*/\1/p')"
-fit="$(head -c "$maxn" /dev/zero | tr '\0' 'b')"
+maxu="$(printf '%s' "$out" | sed -n 's/.*or about \([0-9]*\) for non-ASCII.*/\1/p')"
+fit="SENTINEL$(head -c "$((maxn - 8))" /dev/zero | tr '\0' 'b')"
 capin "$fit" bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
 check_rc "macos: just-under-limit set exits 0" "0" "$rc"
 check "macos: just-under-limit round trips" "same" "$(rt "$odd" API_KEY "$fit")"
-over="$(head -c "$((maxn + 1))" /dev/zero | tr '\0' 'b')"
+over="SENTINEL$(head -c "$((maxn - 7))" /dev/zero | tr '\0' 'b')"
 capin "$over" bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
 check_rc "macos: one byte over the limit exits 1" "1" "$rc"
 check "macos: one byte over keeps old value" "same" "$(rt "$odd" API_KEY "$fit")"
-nonascii="$(printf 'é%.0s' $(seq 1 1200))"
+nonascii="SENTINEL$(printf 'é%.0s' $(seq 1 1200))"
 capin "$nonascii" bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
 check_rc "macos: over-long non-ASCII exits 1" "1" "$rc"
 check "macos: over-long non-ASCII keeps old value" "same" "$(rt "$odd" API_KEY "$fit")"
+# the non-ASCII figure is exact too: maxu bytes fit, one more pair does not
+fitu="SENTINEL$(printf 'é%.0s' $(seq 1 $(( (maxu - 8) / 2 ))))"
+capin "$fitu" bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
+check_rc "macos: non-ASCII at the stated limit exits 0" "0" "$rc"
+check "macos: non-ASCII at the stated limit round trips" "same" "$(rt "$odd" API_KEY "$fitu")"
+overu="SENTINEL$(printf 'é%.0s' $(seq 1 $(( (maxu - 8) / 2 + 3 ))))"
+capin "$overu" bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
+check_rc "macos: non-ASCII past the stated limit exits 1" "1" "$rc"
+check "macos: non-ASCII past the limit keeps old value" "same" "$(rt "$odd" API_KEY "$fitu")"
 
 export KEEL_SECRET_OS=linux
 capin "$V1" env KEEL_FAKE_NO_DBUS=1 bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$tmp/b-linux" "$ROOT/bin/keel-secret"
@@ -678,6 +719,12 @@ cap ks "$tmp/i-big" import "$tmp/big.env"
 check_rc "import: too large exit 1" "1" "$rc"
 check "import: too large message" "too large for" "$out"
 check "import: too large lists what was stored" "^already stored: OK_FIRST$" "$out"
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/istore-bigm"
+git init -q "$tmp/i-bigm"; { printf 'OK_FIRST=okokokok1\n'; printf 'BIG_KEY=SENTINEL%s\n' "$(head -c 3000 /dev/zero | tr '\0' 'q')"; } > "$tmp/bigm.env"
+cap ks "$tmp/i-bigm" import "$tmp/bigm.env"
+check_rc "import macos: too long exit 1" "1" "$rc"
+check "import macos: too long message" "BIG_KEY is too long for the macOS Keychain" "$out"
+check "import macos: too long lists what was stored" "^already stored: OK_FIRST$" "$out"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
 
 # round 2: terminal-safe quoting, quote-error stop, linear parsing, stray env, manifest guard
@@ -706,20 +753,24 @@ cap bash -c "$devcmd"
 check_rc "import: non-ASCII developer command round trip" "0" "$rc"
 check "import: non-ASCII summary uses escapes" 'imported 1 secret from \$'"'" "$out"
 # a symlinked parent folder whose real name carries a C1 byte
+skip_if_nosym
 mkdir -p "$tmp/c1$(printf '\302\233')dir"; ln -s "$tmp/c1$(printf '\302\233')dir" "$tmp/c1link"
 printf 'C1_KEY=c1c1c1c1c1\n' > "$tmp/c1link/f.env"
 cap ks "$tmp/proj" import "$tmp/c1link/f.env"
 check_rc "import: C1 parent folder imports" "0" "$rc"
 check "import: C1 parent folder shown escaped" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c "$(printf '\233')")"
+skip_end
 # N2: stray environment never reaches output
 cap env KS_TRAIL=LEAKME IMP_WARN=LEAKME2 "$ROOT/bin/keel-secret" rm bad-name
 check "env: KS_TRAIL not printed" "" "$(printf '%s' "$out" | grep LEAKME)"
 # N4: a symlinked .keel stops the import before anything is stored
+skip_if_nosym
 git init -q "$tmp/i-lk"; mkdir -p "$tmp/i-lk-dir"; ln -s "$tmp/i-lk-dir" "$tmp/i-lk/.keel"
 printf 'LK_KEY=lklklklk12\n' > "$tmp/lk.env"
 cap ks "$tmp/i-lk" import "$tmp/lk.env"
 check_rc "import: symlinked .keel exit 1" "1" "$rc"
 check "import: symlinked .keel stores nothing" "" "$(rt "$tmp/i-lk" LK_KEY lklklklk12)"
+skip_end
 # OOS2: an unclosed quote followed by thousands of lines is parsed in linear time
 { printf 'A="abc\n'; i=0; while [ $i -lt 5000 ]; do printf 'line%d\n' "$i"; i=$((i+1)); done; } > "$tmp/long.env"
 SECONDS=0; cap ks "$tmp/proj" import "$tmp/long.env"; el=$SECONDS
@@ -734,6 +785,7 @@ out="$(cd "$c1d" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set C1_K --stdi
 check_rc "r14: set in a C1-named folder exit 0" "0" "$rc"
 check "r14: stored line has no raw 0x9B" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c "$(printf '\233')")"
 check "r14: stored line shows the folder escaped" "stored C1_K in .*(keel: C1_K (\$'p" "$out"
+skip_if_nosym
 rm -f "$c1d/.git/keel-project-id"; ln -s "$tmp/lk-target" "$c1d/.git/keel-project-id"
 out="$(cd "$c1d" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set C1_K --stdin 2>&1)"; rc=$?; seen="$seen$out"
 check_rc "r14: symlinked id file exit 1" "1" "$rc"
@@ -743,6 +795,7 @@ rm -f "$c1d/.git/keel-project-id"
 rm -rf "$c1d/.keel"; ln -s "$tmp/lk-dir" "$c1d/.keel"
 out="$(cd "$c1d" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set C1_K --stdin 2>&1)"; seen="$seen$out"
 check "r14: manifest error has no raw 0x9B" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c "$(printf '\233')")"
+skip_end
 rm -f "$c1d/.keel"; : > "$c1d/.keel"
 out="$(cd "$c1d" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set C1_K --stdin 2>&1)"; rc=$?; seen="$seen$out"
 check_rc "r14: .keel a regular file exit 1" "1" "$rc"
@@ -757,6 +810,7 @@ cap bash -c 'cd "$1" && CDPATH="$2" bin/keel-secret help' _ "$ROOT" "$tmp/decoy"
 check_rc "r14: relative invocation ignores a decoy CDPATH" "0" "$rc"
 check "r14: relative invocation resolved KS_HOME" "Usage" "$out"
 # a symlink to a folder whose real name ends in a newline is refused, never confused with its sibling
+skip_if_win "POSIX-only: NTFS has no newline in names"
 mkdir -p "$tmp/realdir" "$tmp/realdir"$'\n'
 printf 'WRONG_KEY=wrongwrong1\n' > "$tmp/realdir/f.env"; printf 'RIGHT_KEY=rightright1\n' > "$tmp/realdir"$'\n'"/f.env"
 ln -sfn "$tmp/realdir"$'\n' "$tmp/nllink"
@@ -768,6 +822,7 @@ mkdir -p "$tmp/nlf"; printf 'DECOY_KEY=decoydecoy1\n' > "$tmp/nlf/t"; printf 'RE
 cap bash -c 'cd "$1" && "$2" import "$3"' _ "$tmp/nlf" "$ROOT/bin/keel-secret" $'t\n'
 check_rc "import: newline path with a real t-newline file refused" "1" "$rc"
 check "import: decoy t not imported" "" "$(printf '%s' "$out" | grep -e DECOY_KEY -e REAL_KEY)"
+skip_end
 # skipped entries are counted once
 printf 'PRE_C=prepreprep1\nbad-key="x" junk\n' > "$tmp/cnt.env"
 cap ks "$tmp/proj" import "$tmp/cnt.env"
@@ -780,6 +835,7 @@ check "import: manifest failure still lists the stored name" "^already stored: R
 unset KEEL_SECRET_OS KEEL_FAKE_STORE
 
 # round 4: a project folder with control characters is refused, never confused with a sibling
+skip_if_win "POSIX-only: NTFS has no newline in names"
 export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/istore-r4"
 mkdir -p "$tmp/nlroot/d" "$tmp/nlroot/d"$'\n'
 out="$(cd "$tmp/nlroot/d"$'\n' && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set NL_K --stdin 2>&1)"; rc=$?; seen="$seen$out"
@@ -792,6 +848,7 @@ out="$(cd "$tmp/nlgit/d"$'\n' && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" se
 check_rc "root: git newline folder refused" "1" "$rc"
 check "root: git sibling not written" "" "$(ls -A "$tmp/nlgit/d")"
 check "root: git newline folder has no manifest" "" "$(ls "$tmp/nlgit/d"$'\n'/.keel 2>/dev/null)"
+skip_end
 mkdir -p "$tmp/okroot"; out="$(cd "$tmp/okroot" && printf 'abcdefgh1' | "$ROOT/bin/keel-secret" set OK_K --stdin 2>&1)"; rc=$?
 check_rc "root: a normal non-git folder still works" "0" "$rc"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE
@@ -908,7 +965,7 @@ check_rc "install: needs no project" "0" "$rc"
 
 # nothing derived from any value in any output captured above
 leaked=
-for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "keel-b64:$(printf '%s' "$V2" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$V3" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$LONGU" | base64 | tr -d '\n')"; do
+for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "$long" "$fit" "$over" "$fitu" "$overu" "keel-b64:$(printf '%s' "$V2" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$V3" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$LONGU" | base64 | tr -d '\n')"; do
   case "$seen" in *"$v"*) leaked=leak ;; esac
   vhex="$(printf '%s' "$v" | od -An -tx1 -v | tr -d ' \n')"
   vb64="$(printf '%s' "$v" | base64 | tr -d '\n')"
@@ -917,5 +974,5 @@ done
 case "$seen" in *LEAKEDPART*|*RESTOFSECRET*|*SENTINEL*|*deadbeef00112233*|*keel-b64:*) leaked=leak ;; esac
 check "no leak: all captured output" "" "$leaked"
 
-printf '\n%d passed, %d failed\n' "$pass" "$fail"
+printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

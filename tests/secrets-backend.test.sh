@@ -4,6 +4,12 @@
 # Values are compared inside `sh -c` and never printed. Usage: tests/secrets-backend.test.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# This test talks to the real OS store: drop every test override and the fakes directory.
+unset KEEL_SECRET_OS KEEL_SECRET_POWERSHELL
+for _v in $(env | sed -n 's/^\(KEEL_FAKE_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$_v"; done
+_clean=; _ifs=$IFS; IFS=:
+for _d in $PATH; do case "$_d" in "$ROOT/tests/fakes"|"$ROOT/tests/fakes/") ;; *) _clean="${_clean:+$_clean:}$_d" ;; esac; done
+IFS=$_ifs; PATH="$_clean"; export PATH
 KS="$ROOT/bin/keel-secret"
 pass=0; fail=0
 
@@ -42,7 +48,6 @@ BIGU="SENTINEL-"; i=0; while [ "$i" -lt 110 ]; do BIGU="${BIGU}é…ü-x"; i=$((
 ks list >/dev/null 2>&1; rc=$?
 if [ "$rc" -eq 4 ]; then echo "store unavailable on this machine; cannot run" >&2; exit 4; fi
 
-
 set_value() { # NAME VALUE
   local err rc
   err="$(printf '%s' "$2" | ks set "$1" --stdin 2>&1 >/dev/null)"; rc=$?
@@ -51,7 +56,6 @@ set_value() { # NAME VALUE
   return "$rc"
 }
 
-i=0
 for n in $names1; do
   case "$n" in
     T11_V1) v="$V1" ;; T11_V2) v="$V2" ;; T11_V3) v="$V3" ;; T11_V4) v="$V4" ;;
@@ -70,17 +74,48 @@ for n in $names1; do
   case "$out" in *SENTINEL*) m=1 ;; *) m=0 ;; esac
   check "$n: no SENTINEL in output" "$m"
 done
-# A 4 KB value must be stored exactly or refused (exit 1), never stored truncated, and a refused
-# overwrite must leave the earlier value intact. The comparison happens inside sh -c.
+# Values past one store's limit: a 4 KB value (ASCII, and non-ASCII) must be stored exactly or refused
+# with exit 1, never stored truncated, and a refused overwrite must leave the earlier value intact.
+# Expected exit per OS: macOS 1 (one `security -i` line), Windows 1 (2560 bytes), Linux 0.
+case "$(uname -s)" in
+  Darwin) want_rc=1; os=macos ;;
+  MINGW*|MSYS*) want_rc=1; os=windows ;;
+  *) want_rc=0; os=linux ;;
+esac
 KEEP='keep-SENTINEL-previous-value'
 HUGE="SENTINEL"; while [ "${#HUGE}" -lt 4096 ]; do HUGE="${HUGE}abcdefghij0123456789"; done; HUGE="${HUGE:0:4096}"
-set_value T11_HUGE "$KEEP"; check "T11_HUGE: set small value first" "$?"
-printf '%s' "$HUGE" | ks set T11_HUGE --stdin >/dev/null 2>&1; rc=$?
-case "$rc" in 0|1) check "T11_HUGE: 4 KB set exits 0 or 1" 0 ;; *) bad "T11_HUGE: 4 KB set exited $rc" ;; esac
-if [ "$rc" -eq 0 ]; then want="$HUGE"; else want="$KEEP"; fi
-out="$(cd "$proj" && EXPECT="$want" "$KS" run --only T11_HUGE -- sh -c '[ "$T11_HUGE" = "$EXPECT" ] && echo ok' 2>/dev/null)"
-[ "$out" = ok ]; check "T11_HUGE: stored exactly or old value intact (never truncated)" "$?"
-HUGE=; want=; KEEP=
+HUGEU="SENTINEL-"; k=0; while [ "$k" -lt 460 ]; do HUGEU="${HUGEU}é…ü-x"; k=$((k+1)); done   # about 4 KB, non-ASCII
+for kind in ascii nonascii; do
+  if [ "$kind" = ascii ]; then big="$HUGE"; else big="$HUGEU"; fi
+  set_value T11_HUGE "$KEEP"; check "T11_HUGE $kind: set small value first" "$?"
+  err="$(printf '%s' "$big" | ks set T11_HUGE --stdin 2>&1 >/dev/null)"; rc=$?
+  [ "$rc" -eq "$want_rc" ]; check "T11_HUGE $kind: 4 KB set exits $want_rc on $os (got $rc)" "$?"
+  if [ "$rc" -eq 0 ]; then want="$big"; else want="$KEEP"; fi
+  out="$(cd "$proj" && EXPECT="$want" "$KS" run --only T11_HUGE -- sh -c '[ "$T11_HUGE" = "$EXPECT" ] && echo ok' 2>/dev/null)"
+  [ "$out" = ok ]; check "T11_HUGE $kind: stored exactly or old value intact (never truncated)" "$?"
+  if [ "$want_rc" -eq 1 ]; then
+    case "$os" in macos) pat='T11_HUGE is too long for the macOS Keychain (about [0-9]* bytes max for this name, or about [0-9]* for non-ASCII; the value was not stored)' ;; *) pat='T11_HUGE is too large for' ;; esac
+    printf '%s' "$err" | grep -q -- "$pat"; check "T11_HUGE $kind: refusal message" "$?"
+  fi
+  # macOS: the stated limits are real. Store exactly N ASCII bytes, and exactly M non-ASCII bytes.
+  if [ "$os" = macos ] && [ "$kind" = ascii ]; then
+    maxn="$(printf '%s' "$err" | sed -n 's/.*about \([0-9]*\) bytes max.*/\1/p')"
+    maxu="$(printf '%s' "$err" | sed -n 's/.*or about \([0-9]*\) for non-ASCII.*/\1/p')"
+    if [ -n "$maxn" ] && [ -n "$maxu" ]; then
+      fit="SENTINEL$(head -c "$((maxn - 8))" /dev/zero | tr '\0' 'b')"
+      set_value T11_HUGE "$fit"; check "T11_HUGE: exactly $maxn ASCII bytes store" "$?"
+      out="$(cd "$proj" && EXPECT="$fit" "$KS" run --only T11_HUGE -- sh -c '[ "$T11_HUGE" = "$EXPECT" ] && echo ok' 2>/dev/null)"
+      [ "$out" = ok ]; check "T11_HUGE: exactly $maxn ASCII bytes round trip" "$?"
+      fitu="SENTINEL$(printf 'é%.0s' $(seq 1 $(( (maxu - 8) / 2 ))))"
+      set_value T11_HUGE "$fitu"; check "T11_HUGE: about $maxu non-ASCII bytes store" "$?"
+      out="$(cd "$proj" && EXPECT="$fitu" "$KS" run --only T11_HUGE -- sh -c '[ "$T11_HUGE" = "$EXPECT" ] && echo ok' 2>/dev/null)"
+      [ "$out" = ok ]; check "T11_HUGE: about $maxu non-ASCII bytes round trip" "$?"
+    else
+      bad "T11_HUGE: could not read the stated limits from the refusal"
+    fi
+  fi
+done
+HUGE=; HUGEU=; big=; want=; KEEP=; fit=; fitu=
 v=; BIGA=; BIGU=; V1=; V2=; V3=; V4=
 pid="$(cat "$proj/.git/keel-project-id" 2>/dev/null)"
 

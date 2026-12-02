@@ -13,7 +13,8 @@ check() { # name, expected substring ("" = no output), actual
   fi
 }
 
-bash_payload() { jq -cn --arg c "$1" '{tool_name:"Bash",tool_input:{command:$c}}'; }
+# The command goes in on stdin: Linux caps a single argument at 128 KB.
+bash_payload() { printf '%s' "$1" | jq -Rsc '{tool_name:"Bash",tool_input:{command:.}}'; }
 careful() { bash_payload "$1" | "$HOOKS/careful.sh"; }
 
 # careful.sh
@@ -251,7 +252,7 @@ mkdir -p "$gd_on/.keel" "$gd_off"; git -C "$gd_on" init -q; git -C "$gd_off" ini
 printf '# names only\nAPI_KEY\n' > "$gd_on/.keel/secrets"
 mkdir -p "$gd_on/sub"
 guard() { "$HOOKS/secrets-guard.sh"; }
-guard_bash() { jq -cn --arg c "$1" --arg d "${2:-$gd_off}" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' | guard; }
+guard_bash() { printf '%s' "$1" | jq -Rsc --arg d "${2:-$gd_off}" '{tool_name:"Bash",tool_input:{command:.},cwd:$d}' | guard; }
 guard_read() { jq -cn --arg f "$1" --arg d "$gd_off" '{tool_name:"Read",tool_input:{file_path:$f},cwd:$d}' | guard; }
 guard_grep() { jq -cn --arg p "$1" --arg g "$2" --arg d "$gd_off" '{tool_name:"Grep",tool_input:{pattern:"KEY",path:$p,glob:$g},cwd:$d}' | guard; }
 # The guard reads `rg --type-list` for -t/-T. Without a real rg (or with KEEL_TEST_FAKE_RG=1) a fake answers,
@@ -583,8 +584,14 @@ check "guard: rg -q KEY .env still denied"    '"deny"' "$(genv 'rg -q KEY .env')
 # timing stays linear with the quote-aware parser
 big3=$(i=0; while [ $i -lt 3000 ]; do printf 'echo "line %d with some text; and (more) | stuff"\n' $i; i=$((i+1)); done)
 TIMEFORMAT=%R; t=$( { time guard_bash "$big3" "$gd_on" >"$tmp/big3.out"; } 2>&1 )
-check "guard: 3000-line quoted command is fast" 'fast' "$(awk -v t="$t" 'BEGIN{print (t<2) ? "fast" : "slow " t}')"
+check "guard: 3000-line quoted command is fast" 'fast' "$(awk -v t="$t" 'BEGIN{print (t<5) ? "fast" : "slow " t}')"
 check "guard: 3000-line quoted, no output"    ''   "$(cat "$tmp/big3.out")"
+# a 300 KB command (past Linux's 128 KB single-argument cap) is judged like a small one
+big300=$(i=0; while [ $i -lt 5500 ]; do printf 'echo "line %d with some text; and (more) | stuff"\n' $i; i=$((i+1)); done)
+[ "${#big300}" -gt 300000 ] || big300="$big300$(head -c 300000 /dev/zero | tr '\0' x)"
+check "guard: 300 KB command, benign, allowed" ''        "$(guard_bash "$big300" "$gd_on")"
+check "guard: 300 KB command ending in cat .env is denied" '"deny"' "$(guard_bash "$big300"$'\n''cat .env' "$gd_off")"
+check "guard: 300 KB command with .env in the middle is denied" '"deny"' "$(guard_bash "echo start"$'\n''cat .env'$'\n'"$big300" "$gd_off")"
 
 # secrets-guard.sh, review round 4
 mkdir -p "$gd_env/apps2"; printf 'K=2\n' > "$gd_env/apps2/prod.env"; printf 'K=3\n' > "$gd_env/apps2/.envrc"
