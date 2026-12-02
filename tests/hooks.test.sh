@@ -254,6 +254,27 @@ guard() { "$HOOKS/secrets-guard.sh"; }
 guard_bash() { jq -cn --arg c "$1" --arg d "${2:-$gd_off}" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' | guard; }
 guard_read() { jq -cn --arg f "$1" --arg d "$gd_off" '{tool_name:"Read",tool_input:{file_path:$f},cwd:$d}' | guard; }
 guard_grep() { jq -cn --arg p "$1" --arg g "$2" --arg d "$gd_off" '{tool_name:"Grep",tool_input:{pattern:"KEY",path:$p,glob:$g},cwd:$d}' | guard; }
+# The guard reads `rg --type-list` for -t/-T. Without a real rg (or with KEEL_TEST_FAKE_RG=1) a fake answers,
+# with lines copied from ripgrep 16.0.0, plus the command's --type-add definitions. bad-rg always fails.
+gd_fake="$tmp/fake-rg"; gd_badrg="$tmp/bad-rg"; mkdir -p "$gd_fake" "$gd_badrg"
+cat > "$gd_fake/rg" <<'FAKE'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --type-add) printf '%s: %s\n' "${2%%:*}" "${2#*:}"; shift 2 ;;
+    --type-list) cat <<'LIST'
+lua: *.lua
+sh: *.bash, *.bashrc, *.csh, *.cshrc, *.env, *.ksh, *.kshrc, *.sh, *.tcsh, *.zsh, .bash_login, .bash_logout, .bash_profile, .bashrc, .cshrc, .env, .kshrc, .login, .logout, .profile, .tcshrc, .zlogin, .zlogout, .zprofile, .zshenv, .zshrc, bash_login, bash_logout, bash_profile, bashrc, profile, zlogin, zlogout, zprofile, zshenv, zshrc
+ts: *.cts, *.mts, *.ts, *.tsx
+LIST
+      exit 0 ;;
+    *) shift ;;
+  esac
+done
+exit 2
+FAKE
+printf '#!/bin/sh\nexit 2\n' > "$gd_badrg/rg"; chmod +x "$gd_fake/rg" "$gd_badrg/rg"
+if [ -n "${KEEL_TEST_FAKE_RG:-}" ] || ! command -v rg >/dev/null 2>&1; then PATH="$gd_fake:$PATH"; fi
 
 check "guard: Read .env"               '"deny"' "$(guard_read '.env')"
 check "guard: Read app/.env.local"     '"deny"' "$(guard_read 'app/.env.local')"
@@ -759,6 +780,40 @@ for c in 'docker run -v "$(pwd):/app" node:20 npm test' 'source "$(dirname "$0")
          'grep -rn TODO src' 'git log --oneline -- .env' 'rg -n "process.env" --type ts' 'ls -la | grep env'; do
   check "guard: everyday command passes [$c]" '' "$(gcfg "$c")"
 done
+
+# secrets-guard.sh, review round 5b
+# -t/-T: a type narrows only when none of its globs (from rg --type-list, with the command's --type-add) match the dotenv
+for c in 'rg -t sh KEY' 'rg -tsh KEY' 'rg --type sh KEY' 'rg --type=sh KEY' 'rg -t sh -t ts KEY' 'rg -t ts -t sh KEY' \
+         "rg --type-add 'cfg:*.env' -t cfg KEY" 'rg --type-add=cfg:*.env --type cfg KEY' 'rg -t nosuchtype KEY'; do
+  check "guard: rg type that can match a dotenv [$c]" '"deny"' "$(gcfg "$c")"
+done
+for c in 'rg -t ts KEY' 'rg -t lua -t ts KEY' "rg --type-add 'web:*.html' -t web KEY" 'rg -T sh KEY' 'rg --type-not=sh KEY' \
+         'rg --type-not sh KEY' "rg -t sh -g '*.ts' KEY"; do
+  check "guard: rg type that cannot match a dotenv [$c]" '' "$(gcfg "$c")"
+done
+check "guard: rg --hidden -t ts KEY still passes"  ''       "$(genv 'rg --hidden -t ts KEY')"
+check "guard: rg --hidden -T sh leaves .envrc"     'apps2/.envrc' "$(genv 'rg --hidden -T sh KEY')"
+check "guard: --type-list fails, -t does not narrow" '"deny"' "$(PATH="$gd_badrg:$PATH" gcfg 'rg -t ts KEY')"
+check "guard: --type-list fails, -T excludes nothing" '"deny"' "$(PATH="$gd_badrg:$PATH" gcfg 'rg -T sh KEY')"
+# S33: stdin exemption only for a heredoc, here-string, pipe or regular file; xargs turns stdin into arguments
+for c in 'rg KEY < /dev/null' 'rg KEY </dev/null' 'rg KEY <&-' 'rg KEY < nosuch.txt' 'find . -name "*.env" | xargs rg KEY' \
+         'git ls-files | xargs rg KEY' 'ls | xargs -0 rg -n KEY' 'ls | sudo xargs rg KEY'; do
+  check "guard: rg still reads the tree [$c]" '"deny"' "$(gcfg "$c")"
+done
+for c in 'git log | rg fix' 'rg KEY <<< "$x"' 'rg KEY < src/a.ts' 'rg KEY <src/a.ts' $'rg KEY <<EOF\nhi\nEOF' 'rg KEY < <(git log)' \
+         'ls | xargs rg KEY src'; do
+  check "guard: rg reads stdin or named files [$c]" '' "$(gcfg "$c")"
+done
+# S35: --iglob compares case-insensitively; -g, --glob, --include and --exclude stay case-sensitive
+gd_icase="$tmp/guard-icase"; mkdir -p "$gd_icase/cfg"; git -C "$gd_icase" init -q; printf 'K=1\n' > "$gd_icase/cfg/prod.env.local"
+check "guard: rg --iglob '*.ENV*' KEY"             '"deny"' "$(guard_bash "rg --iglob '*.ENV*' KEY" "$gd_icase")"
+check "guard: rg --iglob 'CFG/**' matches cfg/"    '"deny"' "$(gcfg "rg --iglob 'CFG/**' KEY")"
+check "guard: rg --iglob=CFG/** matches cfg/"      '"deny"' "$(gcfg 'rg --iglob=CFG/** KEY')"
+check "guard: rg -g 'CFG/**' is case-sensitive"    ''       "$(gcfg "rg -g 'CFG/**' KEY")"
+check "guard: rg --hidden --iglob '!.ENV*' KEY"    ''       "$(guard_bash "rg --hidden --iglob '!.ENV*' KEY" "$gd_hid")"
+check "guard: rg --iglob '!CFG' KEY"               ''       "$(gcfg "rg --iglob '!CFG' KEY")"
+check "guard: rg --hidden -g '!.ENV*' is case-sensitive" '"deny"' "$(guard_bash "rg --hidden -g '!.ENV*' KEY" "$gd_hid")"
+check "guard: grep --exclude=.ENV* is case-sensitive" '"deny"' "$(guard_bash "grep -rn --exclude='.ENV*' KEY ." "$gd_hid")"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -112,9 +112,10 @@ skipwords=" { } ! then do else if elif while until "
 mk=$'\017'                   # segment from a heredoc body given to a non-shell interpreter
 pm=$'\021'                   # segment whose stdin is a pipe
 sb=$'\020'                   # stands for a command substitution inside a word
+ic=$'\022'                   # marks an rg --iglob value (compared case-insensitively)
 
 
-globs=(); excl=(); excld=(); incl=()
+globs=(); excl=(); excld=(); incl=(); tnames=(); tnots=(); tadd=()
 # A path argument that aims at a dotenv file. Literal checks happen now; globs are queued.
 check_one() {
   local a=$1
@@ -173,9 +174,12 @@ deny_search() {
 #   inc/exc, grep: the base name. inc, rg: the base name for a glob without a slash, else the path.
 #   exc, rg: the same, tried on the file and on each directory above it (an excluded directory
 #   excludes what is under it). dir (grep --exclude-dir): any directory the path runs through.
-glob_cover() {  # tool, glob, base name, path, mode (inc, exc or dir)
-  local g=$2 pre rest items post cand p c
+glob_cover() {  # tool, glob, base name, path, mode (inc, exc or dir); called with nocasematch off
+  local g=$2 pre rest items post cand p c r
   case "$g" in
+    "$ic"*)        # --iglob: the same match, ignoring case
+      shopt -s nocasematch; glob_cover "$1" "${g#"$ic"}" "$3" "$4" "$5"; r=$?; shopt -u nocasematch
+      return $r ;;
     *\{*,*\}*)
       pre=${g%%\{*}; rest=${g#*\{}; items=${rest%%\}*}; post=${rest#*\}}
       local IFS=,; local cands=($items)
@@ -203,6 +207,29 @@ glob_cover() {  # tool, glob, base name, path, mode (inc, exc or dir)
   case "$3" in $g) return 0 ;; esac
   return 1
 }
+# rg's -t and -T types, from one `rg --type-list` run with the command's own --type-add and --type-clear
+# (in order). tg_in / tg_out: the globs of the -t / -T types, comma-separated. t_open=1 when -t can't
+# narrow: the list failed (no rg) or does not name one of the types.
+rg_types() {
+  local list line t hit oi=$IFS
+  tg_in=""; tg_out=""; t_open=0
+  list=$(rg ${tadd[@]+"${tadd[@]}"} --type-list 2>/dev/null) || { t_open=1; return 0; }
+  IFS=$nl
+  for t in ${tnames[@]+"${tnames[@]}"}; do
+    hit=0
+    for line in $list; do case "$line" in "$t: "*) tg_in="$tg_in,${line#*: }"; hit=1; break ;; esac; done
+    [ $hit -eq 1 ] || t_open=1
+  done
+  for t in ${tnots[@]+"${tnots[@]}"}; do
+    for line in $list; do case "$line" in "$t: "*) tg_out="$tg_out,${line#*: }"; break ;; esac; done
+  done
+  IFS=$oi
+}
+type_hit() {  # comma-separated type globs, base name (case-sensitive like rg)
+  local g IFS=,
+  for g in $1; do g=${g# }; [ -n "$g" ] || continue; case "$2" in $g) return 0 ;; esac; done
+  return 1
+}
 # A search root that starts with a command substitution ("$(pwd)", "$(git rev-parse --show-toplevel)/src"):
 # cwd plus the rest of the word; else the git top level plus the rest; else the top level (cwd outside git).
 sub_root() {  # root → rr
@@ -218,7 +245,7 @@ sub_root() {  # root → rr
 # rg also skips hidden files (unless --hidden, -. or -uu) and ignored ones (unless -u, --unrestricted or --no-ignore*).
 # One bounded find: depth 4, node_modules .git vendor .venv pruned below the roots, never a root itself.
 search_dotenv() {  # tool, deref, search paths...
-  local t=$1 deref=$2 p f r b rel x covered oi=$IFS found keep=1 ignoff=1 ign k n fo=-H
+  local t=$1 deref=$2 p f r b rel x covered oi=$IFS found keep=1 ignoff=1 ign k n fo=-H tg_in tg_out t_open
   local roots=() cands=() hidp=()
   shift 2
   [ $# -eq 0 ] && set -- .
@@ -248,7 +275,8 @@ search_dotenv() {  # tool, deref, search paths...
     [ $ucount -ge 1 ] || [ $noign -eq 1 ] || ignoff=0
   fi
   # Stop at the first hit only when every dotenv found is read for sure.
-  { [ ${#incl[@]} -gt 0 ] || [ ${#excl[@]} -gt 0 ] || [ ${#excld[@]} -gt 0 ] || [ $ignoff -eq 0 ]; } && keep=100000
+  { [ ${#incl[@]} -gt 0 ] || [ ${#excl[@]} -gt 0 ] || [ ${#excld[@]} -gt 0 ] || [ $ignoff -eq 0 ] ||
+    [ ${#tnames[@]} -gt 0 ] || [ ${#tnots[@]} -gt 0 ]; } && keep=100000
   [ $deref -eq 1 ] && fo=-L
   found=$( cd -- "$cwd" 2>/dev/null && find $fo "${roots[@]}" -mindepth 1 -maxdepth 4 \
     \( \( -type d \( -name node_modules -o -name .git -o -name vendor -o -name .venv \) \) ${hidp[@]+"${hidp[@]}"} \) -prune -o \
@@ -256,12 +284,19 @@ search_dotenv() {  # tool, deref, search paths...
        ! -iname '*.example' ! -iname '*.sample' ! -iname '*.template' ! -iname '*.dist' ! -iname '*.defaults' -print \) 2>/dev/null | head -$keep )
   [ -z "$found" ] && return 0
   shopt -u nocasematch
+  # rg types apply when no include glob is given (a glob that matches a file overrides its type).
+  # Several -t types are a union: a file is left out only when none of them matches it.
+  tg_in=""; tg_out=""; t_open=1
+  if [ ${#incl[@]} -eq 0 ] && { [ ${#tnames[@]} -gt 0 ] || [ ${#tnots[@]} -gt 0 ]; }; then rg_types; fi
   IFS=$nl
   for f in $found; do
     b=${f##*/}; rel=${f#./}; covered=0
     if [ ${#incl[@]} -gt 0 ]; then
       covered=1
       for x in "${incl[@]}"; do glob_cover "$t" "$x" "$b" "$rel" inc && { covered=0; break; }; done
+    else
+      [ ${#tnames[@]} -gt 0 ] && [ $t_open -eq 0 ] && ! type_hit "$tg_in" "$b" && covered=1
+      [ $covered -eq 0 ] && [ -n "$tg_out" ] && type_hit "$tg_out" "$b" && covered=1
     fi
     if [ $covered -eq 0 ]; then
       for x in ${excl[@]+"${excl[@]}"}; do glob_cover "$t" "$x" "$b" "$rel" exc && { covered=1; break; }; done
@@ -283,25 +318,30 @@ search_dotenv() {  # tool, deref, search paths...
   fi
   deny_search "${cands[0]}"
 }
-# Values of search options: include and exclude globs, -d recurse, and rg's -t types.
+# Values of search options: include and exclude globs, -d recurse, and rg's types.
 vcheck() {  # option (compared case-sensitively: -T is not -t), value
-  local o
+  local o m=""
   shopt -u nocasematch
   case "$1" in
-    -g|--glob|--iglob|--include) o=inc ;;
+    -g|--glob|--include) o=inc ;;
+    --iglob) o=inc; m=$ic ;;
     --exclude) o=exc ;;
     --exclude-dir) o=exd ;;
     -d|--directories) o=dir ;;
     -t|--type) o=type ;;
+    -T|--type-not) o=tnot ;;
+    --type-add|--type-clear) o=tadd ;;
     *) o="" ;;
   esac
   shopt -s nocasematch
   case "$o" in
-    inc) case "$2" in '!'*) excl+=("${2#!}") ;; *) grep_glob_hit "$2" && deny_glob "$2"; incl+=("$2") ;; esac ;;
+    inc) case "$2" in '!'*) excl+=("$m${2#!}") ;; *) grep_glob_hit "$2" && deny_glob "$2"; incl+=("$m$2") ;; esac ;;
     exc) excl+=("$2") ;;
     exd) [ "$gf" = grep ] && excld+=("$2") ;;
     dir) [ "$gf" = grep ] && [ "$2" = recurse ] && rec=1 ;;
-    type) [ "$gf" = rg ] && case "$2" in *env*) tenv=1 ;; *) tnarrow=1 ;; esac ;;
+    type) [ "$gf" = rg ] && tnames+=("$2") ;;
+    tnot) [ "$gf" = rg ] && tnots+=("$2") ;;
+    tadd) [ "$gf" = rg ] && tadd+=("$1" "$2") ;;
   esac
   return 0
 }
@@ -439,6 +479,14 @@ grep_is_quiet() {
   shopt -s nocasematch
 }
 
+# rg reads stdin, not the tree, when stdin is a regular file or a pipe. A process substitution (or a
+# path built by a substitution) counts; /dev/null, <&- and a missing file do not.
+stdin_from() {  # redirect target
+  local f=$1
+  case "$f" in "$sb"*) sin=1; return 0 ;; '') return 0 ;; /*) ;; *) f=$cwd/$f ;; esac
+  [ -f "$f" ] && sin=1
+  return 0
+}
 has_sub() { local x; for x in ${args[@]+"${args[@]}"}; do [ "$x" = "$1" ] && return 0; done; return 1; }
 envask() { [ "$nodump" -eq 1 ] || ask_env=1; }
 
@@ -673,15 +721,15 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   [ ${#words[@]} -eq 0 ] && continue
 
   # Drop redirections: an input from a dotenv file is a read; output targets are writes.
-  # sin=1 when stdin comes from a file, heredoc or here-string.
+  # sin=1 when stdin is a heredoc, a here-string or a `<` from a regular file or a pipe.
   ws=(); redir=""; sin=0; j=0; n=${#words[@]}
   while [ $j -lt $n ]; do
     w=${words[$j]}
     case "$w" in
-      '<') t=${words[$((j+1))]-}; j=$((j+2)); sin=1; is_dotenv "$t" && redir=$t; continue ;;
+      '<') t=${words[$((j+1))]-}; j=$((j+2)); stdin_from "$t"; is_dotenv "$t" && redir=$t; continue ;;
       '<<'*) sin=1; ws+=("$w") ;;
       '<'\(*) ws+=("$w") ;;
-      '<'*) sin=1; t=${w#<}; is_dotenv "$t" && redir=$t ;;
+      '<'*) t=${w#<}; stdin_from "$t"; is_dotenv "$t" && redir=$t ;;
       '>'*|'&>'*|[0-9]'>'*|[0-9][0-9]'>'*)
         r=${w#*>}; r=${r#>}; r=${r#|}
         [ -z "$r" ] && j=$((j+1)) ;;
@@ -708,7 +756,8 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       case "$w" in -*) i=$((i+1)); continue ;; esac
     fi
     case "$wrappers" in
-      *" $b "*) i=$((i+1))
+      *" $b "*) [ "$b" = xargs ] && pin=0       # xargs turns the pipe into arguments
+                i=$((i+1))
                 while [ $i -lt $n ]; do case "${ws[$i]}" in -*) i=$((i+1)) ;; *) break ;; esac; done
                 continue ;;
     esac
@@ -757,7 +806,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       quiet=0; [ "$gf" = grep ] && grep_is_quiet
       if [ $quiet -eq 0 ]; then
         pat_given=0; nextis=""; valopt=""; globs=(); excl=(); excld=(); incl=(); pat_arg=""; uncertain=0; rec=0; deref=0; paths=()
-        ucount=0; hid=0; noign=0; rquiet=0; tnarrow=0; tenv=0; ddash=0
+        ucount=0; hid=0; noign=0; rquiet=0; ddash=0; tnames=(); tnots=(); tadd=()
         for a in ${args[@]+"${args[@]}"}; do
           case "$nextis" in
             pat) nextis=""; pat_arg=$a; continue ;;
@@ -787,12 +836,12 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
         done
         [ -n "$pat_arg" ] && [ $uncertain -eq 1 ] && exists_dotenv "$pat_arg"
         for a in ${globs[@]+"${globs[@]}"}; do expand_glob "$a"; done
-        # The tree search: grep only with -r; rg always, unless its output has no contents, a type
-        # narrows it, or it has no path and reads a pipe or redirect.
+        # The tree search: grep only with -r; rg always, unless its output has no contents or it
+        # has no path and reads a pipe or redirect. rg's types are applied per file.
         if [ $pat_given -eq 1 ]; then
           case "$gf" in
             grep) [ $rec -ne 0 ] && search_dotenv grep $deref ${paths[@]+"${paths[@]}"} ;;
-            rg) if [ $rquiet -eq 0 ] && { [ $tnarrow -eq 0 ] || [ $tenv -eq 1 ]; } &&
+            rg) if [ $rquiet -eq 0 ] &&
                    { [ ${#paths[@]} -gt 0 ] || { [ $pin -eq 0 ] && [ $sin -eq 0 ]; }; }; then
                   search_dotenv rg $deref ${paths[@]+"${paths[@]}"}
                 fi ;;
