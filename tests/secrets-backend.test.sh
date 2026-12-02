@@ -38,6 +38,7 @@ names="$names1 T11_HUGE"
 cleanup() {
   local n
   for n in $names; do (cd "$proj" 2>/dev/null && "$KS" rm "$n" >/dev/null 2>&1); done
+  [ -n "${oddp:-}" ] && (cd "$oddp" 2>/dev/null && "$KS" rm T11_ODD >/dev/null 2>&1)
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -132,6 +133,26 @@ for kind in ascii nonascii nine; do
     fi
   fi
 done
+# A project folder with a space, an apostrophe and non-ASCII characters (Windows forbids a double quote):
+# the store label is still valid, and set, run, list and rm work.
+oddp="$tmp/my o'dd prøj"
+mkdir -p "$oddp" && (cd "$oddp" && git init -q . && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init) || { echo "git init failed" >&2; exit 1; }
+oks() { (cd "$oddp" && "$KS" "$@"); }
+err="$(printf '%s' "$V2" | oks set T11_ODD --stdin 2>&1 >/dev/null)"; rc=$?
+[ "$rc" -eq 0 ] || printf '  (set T11_ODD exited %s: %s)\n' "$rc" "$(printf '%s' "$err" | head -n 3 | tr '\n' ' ')"
+check "T11_ODD: set in an odd folder" "$rc"
+out="$(cd "$oddp" && EXPECT="$V2" "$KS" run --only T11_ODD -- sh -c '[ "$T11_ODD" = "$EXPECT" ] && echo ok' 2>/dev/null)"
+[ "$out" = ok ]; check "T11_ODD: injected exactly" "$?"
+oks list 2>/dev/null | grep -q '^T11_ODD  set'; check "T11_ODD: list shows set" "$?"
+oid="$(cat "$oddp/.git/keel-project-id" 2>/dev/null)"
+if [ "$os" = macos ]; then
+  # attributes only (no -w): the label keeps the folder name, apostrophe and UTF-8 bytes included
+  security find-generic-password -s keel -a "$oid/T11_ODD" 2>/dev/null | grep -qF "keel: T11_ODD (my o'dd pr\\303\\270j)"
+  check "T11_ODD: label names the odd folder" "$?"
+fi
+oks rm T11_ODD >/dev/null 2>&1; check "T11_ODD: rm" "$?"
+oks list 2>/dev/null | grep -q '^T11_ODD  missing'; check "T11_ODD: list shows missing" "$?"
+
 HUGE=; HUGEU=; HUGE9=; big=; want=; KEEP=; fit=; fitu=
 v=; BIGA=; BIGU=; V1=; V2=; V3=; V4=
 pid="$(cat "$proj/.git/keel-project-id" 2>/dev/null)"
@@ -157,5 +178,6 @@ doc="$(ks doctor 2>&1)"
 printf '%s\n' "$doc" | grep -q '^round trip: ok$'; check "doctor: round trip ok" "$?"
 
 printf 'project id: %s\n' "${pid:-unknown}"
+printf 'odd folder project id: %s\n' "${oid:-unknown}"
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
