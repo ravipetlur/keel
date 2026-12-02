@@ -14,6 +14,7 @@ Goal: code and commands get the secrets they need, and no value ever reaches the
 - `keel-secret list` shows which secrets exist and whether each is set.
 - For a missing secret, run `keel-secret set NAME --why "<what needs it>"`. It may open a password dialog that waits up to 300 s, so give that Bash call a timeout of at least 310000 ms.
 - Run anything that needs secrets as `keel-secret run -- <cmd>`. Output comes back masked as `[masked:NAME]`.
+- Without `--only`, `run` injects every name in `.keel/secrets`, and exits 3 if any of them isn't set. When the command needs only some, name them: `keel-secret run --only STRIPE_SECRET_KEY,DATABASE_URL -- <cmd>`. That way a teammate's repo doesn't make the developer set secrets the command never uses.
 - If the project has a `.env`, propose `keel-secret import .env` and don't read the file.
 
 ## When a command exits 3
@@ -22,7 +23,7 @@ Exit 3 means the developer is needed. The line `keel-secret: needs-developer: <r
 
 | Reason | Do |
 |---|---|
-| `sandbox` | Retry the same command once outside the sandbox. That goes through the developer's normal permission prompt. |
+| `sandbox` | Retry once outside the sandbox: run the same Bash call again with `dangerouslyDisableSandbox: true`. That goes through the developer's normal permission prompt. |
 | `cancelled` | Don't retry. Ask in chat whether they want to set it now. |
 | `headless`, `timeout` | Give the developer the printed terminal command and wait. |
 | `missing` | Run `set` for each missing name, as above. |
