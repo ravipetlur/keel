@@ -422,12 +422,20 @@ for os in macos linux windows; do
   grp INT "$tmp/grp.out" '(sleep 2; echo "late $API_KEY") & sh "$1" "$2"'
   check "$os: run INT drains late output masked" "^late \[masked:API_KEY\]$" "$(cat "$tmp/grp.out")"
   check "$os: run INT drain prints no masking failure" "" "$(grep 'masking failed' "$tmp/grp.out")"
-  # a reader that closes early is not a masking failure
-  ks "$r" run --only API_KEY -- seq 1 200000 2>"$tmp/h.err" | head -1 >/dev/null
-  hst="${PIPESTATUS[0]}"
-  check "$os: run closed reader prints no masking failure" "" "$(cat "$tmp/h.err")"
-  case "$hst" in 0|141) hst=ok ;; esac
-  check_rc "$os: run closed reader status is not a masking failure" "ok" "$hst"
+  # a reader that closes early is not a masking failure, whether SIGPIPE is default or ignored (GitHub
+  # Actions and some supervisors start processes with it ignored). The child's own complaint about the
+  # closed pipe is its business; keel says nothing and passes the child's status on.
+  for pipe in default ignored; do
+    ( [ "$pipe" = ignored ] && trap '' PIPE; cd "$r" && exec "$ROOT/bin/keel-secret" run --only API_KEY -- seq 1 200000) 2>"$tmp/h.err" | head -1 >/dev/null
+    check "$os/$pipe SIGPIPE: run closed reader prints no masking failure" "" "$(grep -e '^keel-secret:' -e 'awk' "$tmp/h.err")"
+    ( [ "$pipe" = ignored ] && trap '' PIPE; cd "$r" && exec "$ROOT/bin/keel-secret" run --only API_KEY -- sh -c 'seq 1 200000 2>/dev/null; exit 7') 2>"$tmp/h.err" | head -1 >/dev/null
+    hst="${PIPESTATUS[0]}"
+    check_rc "$os/$pipe SIGPIPE: run closed reader keeps the child's status" "7" "$hst"
+    check "$os/$pipe SIGPIPE: run closed reader, no message for a child that exits 7" "" "$(cat "$tmp/h.err")"
+    ( [ "$pipe" = ignored ] && trap '' PIPE; cd "$r" && exec "$ROOT/bin/keel-secret" run --only API_KEY -- sh -c 'seq 1 200000 >&2; exit 0') 2>&1 >/dev/null | head -1 >/dev/null
+    hst="${PIPESTATUS[0]}"
+    check_rc "$os/$pipe SIGPIPE: run stderr reader closed early is not a masking failure" "0" "$hst"
+  done
   # a failing masker is reported, not hidden
   mk="$tmp/mk-$os"; mkdir -p "$mk/bin" "$mk/lib"; cp "$ROOT/bin/keel-secret" "$mk/bin/"; cp -R "$ROOT/lib/secret" "$mk/lib/"; rm "$mk/lib/secret/mask.awk"
   cap bash -c 'cd "$1" && "$2" run --only API_KEY -- true' _ "$r" "$mk/bin/keel-secret"
