@@ -163,9 +163,14 @@ ks_get_all() {
   done
 }
 
+# One sanitizer for manifest notes, on write and on display: no control characters, 120 chars max.
+ks_sanitize_note() { # stdin -> stdout
+  tr '\t\r\n' '   ' | tr -d '\000-\010\013-\037\177' | cut -c1-120 | sed 's/^ *//; s/ *$//'
+}
+
 ks_manifest_note() { # name -> the note after '#', if any
   local file; file="$(ks_manifest_path)"
   ks_manifest_guard
   [ -f "$file" ] || return 0
-  awk -v n="$1" '{sub(/\r$/,"")} $1==n{i=index($0,"#"); if(i){s=substr($0,i+1); sub(/^ +/,"",s); print s} exit}' "$file"
+  awk -v n="$1" '{sub(/\r$/,"")} $1==n{i=index($0,"#"); if(i){s=substr($0,i+1); sub(/^ +/,"",s); print s} exit}' "$file" | ks_sanitize_note
 }

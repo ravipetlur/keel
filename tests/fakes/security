@@ -10,25 +10,52 @@ sandbox() {
   echo 'security: SecKeychainItemCreateFromContent (<default>): UNIX[Operation not permitted]' >&2
   exit 161
 }
-parse() { # sets S A X from words
-  S= A= X=
+parse() { # sets S A X L from words
+  S= A= X= L=
   while [ $# -gt 0 ]; do
-    case "$1" in -s) S="$2"; shift ;; -a) A="$2"; shift ;; -X) X="$2"; shift ;; esac
+    case "$1" in -s) S="$2"; shift ;; -a) A="$2"; shift ;; -X) X="$2"; shift ;; -l) L="$2"; shift ;; esac
     shift
   done
 }
+# split a line into words, honoring "double quotes" with backslash escapes; unbalanced quote = error
+tokenize() { # line -> TOK array
+  TOK=(); local line="$1" i c cur= inq=0 have=0
+  for ((i=0; i<${#line}; i++)); do
+    c="${line:i:1}"
+    if [ "$inq" = 1 ]; then
+      case "$c" in
+        \\) i=$((i+1)); cur="$cur${line:i:1}" ;;
+        '"') inq=0 ;;
+        *) cur="$cur$c" ;;
+      esac
+    else
+      case "$c" in
+        '"') inq=1; have=1 ;;
+        ' ') if [ "$have" = 1 ] || [ -n "$cur" ]; then TOK[${#TOK[@]}]="$cur"; cur=; have=0; fi ;;
+        *) cur="$cur$c" ;;
+      esac
+    fi
+  done
+  [ "$inq" = 0 ] || return 1
+  if [ "$have" = 1 ] || [ -n "$cur" ]; then TOK[${#TOK[@]}]="$cur"; fi
+}
+write_fail() {
+  [ "${KEEL_FAKE_WRITE_FAIL:-}" = 1 ] || return 0
+  echo 'security: SecKeychainItemModifyContent: User interaction is not allowed.' >&2
+  exit 1
+}
 add() {
   parse "$@"
-  sandbox
+  sandbox; write_fail
   local f="$store/$(key "$S" "$A")" h i
-  : > "$f"
+  : > "$f"; printf '%s' "$L" > "$f.label"
   for ((i=0; i<${#X}; i+=2)); do h="${X:i:2}"; printf "\\x$h" >> "$f"; done
 }
 case "${1:-}" in
   -i)
     while IFS= read -r line; do
-      read -r -a w <<< "$line"
-      [ "${w[0]:-}" = add-generic-password ] && add "${w[@]:1}"
+      tokenize "$line" || { echo 'security: parse error: unbalanced quote' >&2; exit 1; }
+      [ "${TOK[0]:-}" = add-generic-password ] && add "${TOK[@]:1}"
     done
     ;;
   add-generic-password) shift; add "$@" ;;

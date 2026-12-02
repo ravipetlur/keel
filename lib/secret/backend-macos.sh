@@ -15,7 +15,7 @@ be_has() { security find-generic-password -s keel -a "$1" >/dev/null 2>&1; }
 
 # be_put ACCOUNT LABEL; value on stdin.
 be_put() {
-  local acct="$1" label val enc hex err
+  local acct="$1" label val enc hex err back
   label="$(printf '%s' "$2" | tr -d '"\\\r\n')"
   val="$(cat; printf x)"; val="${val%x}"
   enc="$val"
@@ -26,12 +26,14 @@ be_put() {
   if [ -z "$enc" ] && [ -n "$val" ]; then
     enc="keel-b64:$(printf '%s' "$val" | base64 | tr -d '\n')"
   fi
-  hex="$(printf '%s' "$enc" | od -An -tx1 | tr -d ' \n')"
+  hex="$(printf '%s' "$enc" | od -An -tx1 -v | tr -d ' \n')"
   val=
   err="$(printf 'add-generic-password -U -s keel -a %s -l "%s" -X %s\n' "$acct" "$label" "$hex" \
     | security -i 2>&1 >/dev/null)"
   case "$err" in *"Operation not permitted"*) return 10 ;; esac
-  be_has "$acct" || return 1
+  # Read back and compare: with -U an old value would survive a failed write.
+  back="$(security find-generic-password -s keel -a "$acct" -w 2>/dev/null)" || return 1
+  [ "$back" = "$enc" ] || return 1
   return 0
 }
 
@@ -47,7 +49,11 @@ be_get() {
   esac
 }
 
+# be_del ACCOUNT: 0 deleted, 1 missing or failed, 10 blocked by the sandbox.
 be_del() {
+  local err
   be_has "$1" || return 1
-  security delete-generic-password -s keel -a "$1" >/dev/null 2>&1
+  err="$(security delete-generic-password -s keel -a "$1" 2>&1 >/dev/null)" && return 0
+  case "$err" in *"Operation not permitted"*) return 10 ;; esac
+  return 1
 }

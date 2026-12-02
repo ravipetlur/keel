@@ -12,6 +12,11 @@ check() { # name, expected substring ("" = no output), actual
   fi
 }
 
+check_rc() { # name, expected exit code, actual (exact match)
+  if [ "$2" = "$3" ]; then pass=$((pass+1))
+  else fail=$((fail+1)); printf 'FAIL %s\n  expected exit: %s\n  actual exit:   %s\n' "$1" "$2" "$3"; fi
+}
+
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/keel-secrets.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -24,14 +29,14 @@ git init -q "$tmp/proj" && git -C "$tmp/proj" -c user.email=t@t -c user.name=t c
 mkdir -p "$tmp/proj/sub/dir"
 
 # CLI
-ks "$tmp/proj" help >/dev/null 2>&1;      check "core: help exits 0" "0" "$?"
-ks "$tmp/proj" --help >/dev/null 2>&1;    check "core: --help exits 0" "0" "$?"
+ks "$tmp/proj" help >/dev/null 2>&1;      check_rc "core: help exits 0" "0" "$?"
+ks "$tmp/proj" --help >/dev/null 2>&1;    check_rc "core: --help exits 0" "0" "$?"
 check "core: help prints usage" "Usage" "$(ks "$tmp/proj" help)"
-ks "$tmp/proj" nonsense >/dev/null 2>&1;  check "core: unknown command exits 2" "2" "$?"
+ks "$tmp/proj" nonsense >/dev/null 2>&1;  check_rc "core: unknown command exits 2" "2" "$?"
 
 # names
-for n in A _X STRIPE_SECRET_KEY; do lib "$tmp/proj" ks_valid_name "$n"; check "core: valid name $n" "0" "$?"; done
-for n in a 1A A-B "A B" ""; do lib "$tmp/proj" ks_valid_name "$n"; check "core: invalid name '$n'" "1" "$?"; done
+for n in A _X STRIPE_SECRET_KEY; do lib "$tmp/proj" ks_valid_name "$n"; check_rc "core: valid name $n" "0" "$?"; done
+for n in a 1A A-B "A B" ""; do lib "$tmp/proj" ks_valid_name "$n"; check_rc "core: invalid name '$n'" "1" "$?"; done
 
 # project id
 id="$(lib "$tmp/proj" ks_project_id)"
@@ -45,7 +50,7 @@ check "core: id same from worktree" "$id" "$(lib "$tmp/wt" ks_project_id)"
 git clone -q "$tmp/proj" "$tmp/clone"
 cid="$(lib "$tmp/clone" ks_project_id)"
 check "core: clone gets a new id" '^[0-9a-f]\{16\}$' "$cid"
-[ "$cid" != "$id" ]; check "core: clone id differs" "0" "$?"
+[ "$cid" != "$id" ]; check_rc "core: clone id differs" "0" "$?"
 mkdir -p "$tmp/plain"
 p1="$(lib "$tmp/plain" ks_project_id)"
 check "core: outside git" '^path-[0-9a-f]\{16\}$' "$p1"
@@ -72,16 +77,16 @@ check "core: dev cmd quoting round trip" "^$oddroot|set|A'B|x y$" "$(cd "$tmp" &
 # symlinked id file
 git init -q "$tmp/sym"; : > "$tmp/target"
 ln -s "$tmp/target" "$tmp/sym/.git/keel-project-id"
-lib "$tmp/sym" ks_project_id >/dev/null 2>&1; check "core: symlinked id file refused" "1" "$?"
+lib "$tmp/sym" ks_project_id >/dev/null 2>&1; check_rc "core: symlinked id file refused" "1" "$?"
 check "core: symlink target untouched" "" "$(cat "$tmp/target")"
 
 # OS detection and exit helpers
 check "core: os override" "linux" "$(KEEL_SECRET_OS=linux lib "$tmp/proj" ks_os)"
 check "core: os detect" '^\(macos\|linux\|windows\|unknown\)$' "$(lib "$tmp/proj" ks_os)"
-lib "$tmp/proj" ks_die 7 boom >/dev/null 2>&1; check "core: die exit code" "7" "$?"
+lib "$tmp/proj" ks_die 7 boom >/dev/null 2>&1; check_rc "core: die exit code" "7" "$?"
 check "core: die message" "^keel-secret: boom$" "$(lib "$tmp/proj" ks_die 7 boom 2>&1)"
 out="$(lib "$tmp/proj" ks_needs_dev sandbox "line one" "line two" 2>&1)"; rc=$?
-check "core: needs_dev exit 3" "3" "$rc"
+check_rc "core: needs_dev exit 3" "3" "$rc"
 check "core: needs_dev machine line first" "keel-secret: needs-developer: sandbox" "$(printf '%s\n' "$out" | sed -n 1p)"
 check "core: needs_dev message lines" "line two" "$out"
 
@@ -112,18 +117,18 @@ lib "$tmp/nonl" ks_manifest_add NEW
 check "core: manifest add after no trailing newline" "LAST NEW" "$(lib "$tmp/nonl" ks_manifest_names | tr '\n' ' ' | sed 's/ $//')"
 # symlinked .keel or .keel/secrets is refused for read and write
 git init -q "$tmp/lk1"; : > "$tmp/lk-target"; mkdir -p "$tmp/lk-dir"; ln -s "$tmp/lk-dir" "$tmp/lk1/.keel"
-lib "$tmp/lk1" ks_manifest_add X >/dev/null 2>&1; check "core: symlinked .keel add refused" "1" "$?"
-lib "$tmp/lk1" ks_manifest_names >/dev/null 2>&1; check "core: symlinked .keel read refused" "1" "$?"
+lib "$tmp/lk1" ks_manifest_add X >/dev/null 2>&1; check_rc "core: symlinked .keel add refused" "1" "$?"
+lib "$tmp/lk1" ks_manifest_names >/dev/null 2>&1; check_rc "core: symlinked .keel read refused" "1" "$?"
 check "core: symlinked .keel target untouched" "" "$(ls "$tmp/lk-dir")"
 git init -q "$tmp/lk2"; mkdir -p "$tmp/lk2/.keel"; ln -s "$tmp/lk-target" "$tmp/lk2/.keel/secrets"
-lib "$tmp/lk2" ks_manifest_add X >/dev/null 2>&1; check "core: symlinked secrets add refused" "1" "$?"
-lib "$tmp/lk2" ks_manifest_names >/dev/null 2>&1; check "core: symlinked secrets read refused" "1" "$?"
+lib "$tmp/lk2" ks_manifest_add X >/dev/null 2>&1; check_rc "core: symlinked secrets add refused" "1" "$?"
+lib "$tmp/lk2" ks_manifest_names >/dev/null 2>&1; check_rc "core: symlinked secrets read refused" "1" "$?"
 check "core: symlinked secrets message" "is a symbolic link; refusing" "$(lib "$tmp/lk2" ks_manifest_names 2>&1)"
 check "core: symlinked secrets target untouched" "" "$(cat "$tmp/lk-target")"
 
 # symlinked invocation resolves the plugin root
 ln -s "$ROOT/bin/keel-secret" "$tmp/shim"
-(cd "$tmp/proj" && "$tmp/shim" help >/dev/null 2>&1); check "core: runs via symlink" "0" "$?"
+(cd "$tmp/proj" && "$tmp/shim" help >/dev/null 2>&1); check_rc "core: runs via symlink" "0" "$?"
 
 # same-shell helper (R4) sanity
 check "core: libeval" "yes" "$(libeval "$tmp/proj" 'ks_valid_name OK_1 && echo yes')"
@@ -133,52 +138,108 @@ V1='sk_test_SENTINEL "q" $x \ end'
 V2=$'caf\xc3\xa9-SENTINEL-\x09tab'
 V3=$'-----BEGIN KEY-----\nSENTINELline2abc\n-----END KEY-----'
 V4='deadbeef00112233'
+LONGA="$(printf 'a%.0s' $(seq 300))"
+LONGU="$(printf 'ü%.0s' $(seq 300))"
 export PATH="$ROOT/tests/fakes:$PATH"
+seen=""
+# cap CMD...: run, capture stdout+stderr into $out, exit code into $rc, and remember it for the leak scan.
+cap() { out="$("$@" 2>&1)"; rc=$?; seen="$seen$out"; }
+# capin VALUE CMD...: same, with VALUE on stdin.
+capin() { local v="$1"; shift; out="$(printf '%s' "$v" | "$@" 2>&1)"; rc=$?; seen="$seen$out"; }
+rt() { # os-agnostic round trip: dir, name, expected
+  EXPECT="$3" libeval "$1" 'ks_load_backend; v=$(be_get "$(ks_account '"$2"')"); [ "$v" = "$EXPECT" ] && echo same'
+}
 for os in macos linux; do
   export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/store-$os"
   rm -rf "$KEEL_FAKE_STORE"
-  seen=""
   git init -q "$tmp/b-$os"; p="$tmp/b-$os"
-  out="$(printf '%s' "$V1" | ks "$p" set API_KEY --stdin 2>&1)"; rc=$?; seen="$seen$out"
+  capin "$V1" ks "$p" set API_KEY --stdin
   check "$os: set stores" "stored API_KEY in" "$out"
-  check "$os: set exit 0" "0" "$rc"
-  for pair in "V1:$V1" "V2:$V2" "V3:$V3" "V4:$V4"; do
+  check_rc "$os: set exit 0" "0" "$rc"
+  for pair in "V1:$V1" "V2:$V2" "V3:$V3" "V4:$V4" "LONGA:$LONGA" "LONGU:$LONGU"; do
     vn="${pair%%:*}"; vv="${pair#*:}"
-    printf '%s' "$vv" | ks "$p" set API_KEY --stdin >/dev/null 2>&1
-    check "$os: round trip exact $vn" "same" "$(EXPECT="$vv" libeval "$p" 'ks_load_backend; v=$(be_get "$(ks_account API_KEY)"); [ "$v" = "$EXPECT" ] && echo same')"
+    capin "$vv" ks "$p" set API_KEY --stdin
+    check_rc "$os: set $vn exit" "0" "$rc"
+    check "$os: round trip exact $vn" "same" "$(rt "$p" API_KEY "$vv")"
   done
-  printf 'abcdefgh\n\n' | ks "$p" set TRIM --stdin >/dev/null 2>&1
-  check "$os: trailing newline stripped" "same" "$(EXPECT=abcdefgh libeval "$p" 'ks_load_backend; v=$(be_get "$(ks_account TRIM)"); [ "$v" = "$EXPECT" ] && echo same')"
-  out="$(printf '\n' | ks "$p" set EMPTY --stdin 2>&1)"; rc=$?; seen="$seen$out"
-  check "$os: empty refused" "1" "$rc"
-  out="$(printf 'abc' | ks "$p" set SHORT --stdin 2>&1 >/dev/null)"; seen="$seen$out"
+  capin $'abcdefgh\n\n' ks "$p" set TRIM --stdin
+  check "$os: trailing newline stripped" "same" "$(rt "$p" TRIM abcdefgh)"
+  capin $'\n' ks "$p" set EMPTY --stdin
+  check_rc "$os: empty refused" "1" "$rc"
+  capin abc ks "$p" set SHORT --stdin
   check "$os: short warns" "shorter than 8" "$out"
   check "$os: manifest gets name" "^API_KEY$" "$(cat "$p/.keel/secrets")"
   printf 'OTHER  # a note\n' >> "$p/.keel/secrets"
-  out="$(ks "$p" list 2>&1)"; seen="$seen$out"
+  cap ks "$p" list
   check "$os: list shows set" "^API_KEY  set$" "$out"
   check "$os: list shows missing with note" "^OTHER  missing  # a note$" "$out"
-  out="$(ks "$p" rm API_KEY 2>&1)"; seen="$seen$out"
+  # usage errors never echo an argument
+  capin x ks "$p" set API_KEY SENTINELextra --stdin
+  check_rc "$os: stray argument exit 2" "2" "$rc"
+  check "$os: stray argument position only" "unexpected argument #2" "$out"
+  cap ks "$p" set 'bad SENTINEL' --stdin
+  check_rc "$os: bad name exit 2" "2" "$rc"
+  # notes
+  capin "$V4" ks "$p" set NOTED --stdin --note $'x\nINJECTED'
+  check "$os: newline note adds no name" "" "$(ks "$p" list 2>&1 | grep '^INJECTED')"
+  capin "$V4" ks "$p" set LONGNOTE --stdin --note "$(printf 'n%.0s' $(seq 500))"
+  check_rc "$os: long note under cap" "0" "$([ "$(ks "$p" list | grep '^LONGNOTE' | sed 's/.*# //' | tr -d '\n' | wc -c | tr -d ' ')" -le 120 ]; echo $?)"
+  printf 'ESCY  # red\033[31mtext\n' >> "$p/.keel/secrets"
+  ks "$p" list > "$tmp/list.out" 2>&1
+  check "$os: list drops ESC from notes" "^ESCY  missing  # red\[31mtext$" "$(cat "$tmp/list.out")"
+  check "$os: no ESC byte in list" "0" "$(LC_ALL=C grep -c "$(printf '\033')" "$tmp/list.out")"
+  # rm
+  cap ks "$p" rm API_KEY
   check "$os: rm" "^removed API_KEY$" "$out"
-  check "$os: list after rm" "^API_KEY  missing$" "$(ks "$p" list 2>&1)"
-  ks "$p" rm API_KEY >/dev/null 2>&1; check "$os: rm again fails" "1" "$?"
+  cap ks "$p" list
+  check "$os: list after rm" "^API_KEY  missing$" "$out"
+  cap ks "$p" rm API_KEY
+  check_rc "$os: rm again fails" "1" "$rc"
+  # a refused manifest makes list fail
+  git init -q "$tmp/lk-$os"; mkdir -p "$tmp/lk-$os/.keel"; : > "$tmp/lk-t-$os"; ln -s "$tmp/lk-t-$os" "$tmp/lk-$os/.keel/secrets"
+  cap ks "$tmp/lk-$os" list
+  check_rc "$os: list with symlinked manifest exits 1" "1" "$rc"
+  # odd folder name
   odd="$tmp/my \"odd\" prøj-$os"; git init -q "$odd"
-  printf '%s' "$V1" | ks "$odd" set API_KEY --stdin >/dev/null 2>&1; check "$os: odd folder name" "0" "$?"
-  hex1="$(printf '%s' "$V1" | od -An -tx1 | tr -d ' \n')"
-  b64="$(printf '%s' "$V1" | base64 | tr -d '\n')"
-  case "$seen" in *SENTINEL*|*deadbeef00112233*|*"$hex1"*|*"$b64"*) leaked=leak ;; *) leaked= ;; esac
-  check "$os: no leak" "" "$leaked"
+  capin "$V1" ks "$odd" set API_KEY --stdin
+  check_rc "$os: odd folder name" "0" "$rc"
+  if [ "$os" = macos ]; then
+    oddkey="$(printf 'keel/%s' "$(libeval "$odd" 'ks_account API_KEY')" | od -An -tx1 -v | tr -d ' \n')"
+    check "$os: odd folder label stored" "^keel: API_KEY (my odd prøj-$os)$" "$(cat "$KEEL_FAKE_STORE/$oddkey.item.label")"
+  fi
 done
+
+# macos: sandboxed write and delete, failed write over an existing item
 export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/store-sb"
-out="$(printf '%s' "$V1" | KEEL_FAKE_SANDBOX=1 ks "$odd" set API_KEY --stdin 2>&1)"; rc=$?
-check "macos: sandbox write exit 3" "3" "$rc"
+cd "$odd" && capin "$V1" env KEEL_FAKE_SANDBOX=1 "$ROOT/bin/keel-secret" set API_KEY --stdin; cd "$ROOT"
+check_rc "macos: sandbox write exit 3" "3" "$rc"
 check "macos: sandbox machine line" "keel-secret: needs-developer: sandbox" "$(printf '%s\n' "$out" | sed -n 1p)"
 check "macos: sandbox dev command" "cd '" "$out"
-case "$out" in *SENTINEL*) leaked=leak ;; *) leaked= ;; esac; check "macos: sandbox no leak" "" "$leaked"
+capin "$V1" ks "$odd" set API_KEY --stdin
+cap env KEEL_FAKE_SANDBOX=1 bash -c 'cd "$1" && "$2" rm API_KEY' _ "$odd" "$ROOT/bin/keel-secret"
+check_rc "macos: sandbox rm exit 3" "3" "$rc"
+check "macos: sandbox rm machine line" "keel-secret: needs-developer: sandbox" "$(printf '%s\n' "$out" | sed -n 1p)"
+check "macos: sandbox rm dev command" "cd '" "$out"
+check "macos: sandbox rm kept item" "same" "$(rt "$odd" API_KEY "$V1")"
+capin "$V2" env KEEL_FAKE_WRITE_FAIL=1 bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
+check_rc "macos: failed write over existing exits 1" "1" "$rc"
+check "macos: failed write not reported stored" "" "$(printf '%s' "$out" | grep stored)"
+check "macos: failed write keeps old value" "same" "$(rt "$odd" API_KEY "$V1")"
+
 export KEEL_SECRET_OS=linux
-printf '%s' "$V1" | KEEL_FAKE_NO_DBUS=1 ks "$tmp/b-linux" set API_KEY --stdin >/dev/null 2>&1
-check "linux: no dbus exits 4" "4" "$?"
+capin "$V1" env KEEL_FAKE_NO_DBUS=1 bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$tmp/b-linux" "$ROOT/bin/keel-secret"
+check_rc "linux: no dbus exits 4" "4" "$rc"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE
+
+# nothing derived from any value in any output captured above
+leaked=
+for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU"; do
+  vhex="$(printf '%s' "$v" | od -An -tx1 -v | tr -d ' \n')"
+  vb64="$(printf '%s' "$v" | base64 | tr -d '\n')"
+  case "$seen" in *"$vhex"*|*"$vb64"*) leaked=leak ;; esac
+done
+case "$seen" in *SENTINEL*|*deadbeef00112233*|*keel-b64:*) leaked=leak ;; esac
+check "no leak: all captured output" "" "$leaked"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
