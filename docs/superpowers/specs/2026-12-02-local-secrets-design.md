@@ -50,7 +50,8 @@ keel should let a developer hand over the secrets a project needs, and let the a
 - A UserPromptSubmit hook blocks with `{"decision":"block","reason":"..."}`. `hookSpecificOutput.suppressOriginalPrompt: true` keeps the prompt out of the block message. The reason is shown to the user and not added to context. The blocked prompt can still be written to the local transcript and prompt history, so the paste guard keeps a key away from the model but not off disk. (Source: code.claude.com/docs/en/hooks.md.)
 - PreToolUse decisions are `deny`, `ask` or `allow` via `hookSpecificOutput.permissionDecision`. Tool inputs: Read `file_path`; Grep `pattern`, `path`, `glob`; Glob `pattern`, `path`.
 - PostToolUse can replace a built-in tool's output with `updatedToolOutput` (it must match the tool's output shape). v1 doesn't use this; see "Later".
-- Claude Code's sandbox is off by default. When it is on, macOS blocks Apple Events, so `osascript` dialogs fail. Keychain reads via `security` work inside the sandbox (checked here). `!` commands in the prompt box run outside the sandbox, and their output goes into the model's context.
+- Claude Code's sandbox is off by default. When it is on, macOS blocks Apple Events, so `osascript` dialogs fail. Keychain reads via `security` work inside the sandbox, but writes fail with `UNIX[Operation not permitted]` (both checked here). So `set` and `import` run by the agent under the sandbox also need the "retry outside the sandbox" path.
+- `security find-generic-password -w` returns a printable-ASCII value exactly. Any other value (non-ASCII, tab, newline) comes back hex-encoded, and a value that merely looks like hex comes back raw, so you can't tell which happened (checked here). `!` commands in the prompt box run outside the sandbox, and their output goes into the model's context.
 - This machine is macOS only. Docker isn't running. Linux and Windows can only be proven on CI runners.
 
 ## Approaches (decided: 1)
@@ -83,7 +84,9 @@ keel should let a developer hand over the secrets a project needs, and let the a
 - **Names** follow environment-variable rules, `^[A-Z_][A-Z0-9_]*$`. Anything else is rejected.
 - **No global scope in v1 (decided).** Reusing a key in another project means setting it there too, which takes one prompt.
 - **macOS:** add with `security add-generic-password -U -s keel -a <account> -l <label> -w <value>`, but sent on stdin to `security -i` so the value never appears in a process's argv. Read with `security find-generic-password -s keel -a <account> -w`. Items created by `security` trust `/usr/bin/security`, so reads don't prompt.
-  - The builder must prove that values containing quotes, backslashes, spaces, `$` and non-ASCII text round-trip through `security -i`. Values with a newline are rejected at `set` (see masking).
+  - The value goes in as hex (`-X <hex>`), so `security -i` never has to parse it.
+  - A value made only of printable ASCII (0x20 to 0x7E) that doesn't start with `keel-b64:` is stored as-is, so it reads naturally in Keychain Access. Any other value is stored as `keel-b64:<base64>`. A read that starts with `keel-b64:` is decoded. This makes every value round-trip exactly.
+  - When a write fails with `Operation not permitted` (the sandbox), keel exits 3 with reason `sandbox`.
 - **Linux:** `secret-tool store --label=<label> service keel account <account>` reads the value from stdin. Read with `secret-tool lookup`, delete with `secret-tool clear`. Never call `secret-tool search`: it prints secrets. When no Secret Service is reachable, keel says so and explains how to fix it (`doctor` does the same). It never falls back to anything else.
 - **Windows:** Credential Manager generic credentials with target `keel:<account>`, through `powershell.exe -NoProfile -NonInteractive -Command -`, with the script and values on stdin. Use `CredWrite`, `CredRead` and `CredDelete` via `Add-Type` P/Invoke.
   - `run` reads every name it needs in a single PowerShell call, because `Add-Type` costs about a second.
@@ -115,7 +118,7 @@ The input source is picked in this order:
    - Windows: a PowerShell masked input dialog.
    - The value comes back on the dialog's stdout into a bash variable.
 4. No dialog opened: exit code **3**.
-   - stderr carries one machine-readable reason line: `keel-secret: no-dialog (sandbox|headless|cancelled|timeout)`.
+   - stderr carries one machine-readable reason line: `keel-secret: needs-developer: <reason>`, where the reason is `sandbox`, `headless`, `cancelled` or `timeout`. Every exit 3 uses this line. A secret missing at `run` uses reason `missing`.
    - keel then prints the exact command for the developer to run in their own terminal. It uses the CLI's absolute path, because `bin/` isn't on their PATH (unless they ran `install`).
    - The skill tells the agent what to do for each reason (see Skill).
 
@@ -150,7 +153,7 @@ The CLI's absolute path includes the plugin version, so it changes on every keel
 
 ### Other commands
 
-- **`list`:** each manifest name and each keel-stored name for this project, whether it is set or missing, and its note. Never values.
+- **`list`:** each manifest name (every `set` and `import` adds one), whether it is set or missing, and its note. Never values. The stores are never enumerated, because `secret-tool search` prints secrets.
 - **`rm NAME`:** deletes the stored value. The manifest line stays, because the project still needs the name.
 - **`import FILE`:** parses a dotenv file (`KEY=VALUE`, an optional `export ` prefix, single and double quotes, quoted multi-line values, comments, blank lines). It stores each value, adds the names to the manifest, and prints the names it imported. It never changes or deletes the source file. It ends by telling the developer the file can now be deleted. The agent may run `import`: values go from file to store and never through output.
 - **`doctor`:** which backend is in use, a round-trip test with a throwaway item, whether a dialog can open, and where the manifest is.
