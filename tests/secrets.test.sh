@@ -259,6 +259,70 @@ for os in macos linux windows; do
     check_rc "$os: silent helper makes list exit 1" "1" "$rc"
     check "$os: no heredoc or here-string in backend" "0" "$(grep -c '<<' "$ROOT/lib/secret/backend-windows.sh")"
   fi
+  # run: inject and mask
+  r="$tmp/r-$os"; git init -q "$r"; mkdir -p "$tmp/rt-$os"
+  capin "$V1" ks "$r" set API_KEY --stdin
+  capin "$V3" ks "$r" set PEM --stdin
+  capin abc ks "$r" set SHORT --stdin
+  capin SENTINELabcdefgh ks "$r" set LA --stdin
+  capin SENTINELabcdefgh-longer-tail ks "$r" set LB --stdin
+  printf 'MISSING1\nMISSING2\n' >> "$r/.keel/secrets"
+  runo() { cap ks "$r" run --only "$1" -- "${@:2}"; }
+  export EXPECT="$V1"; runo API_KEY sh -c '[ "$API_KEY" = "$EXPECT" ] && echo ok'
+  check "$os: run injects V1" "^ok$" "$out"
+  export EXPECT="$V3"; runo PEM sh -c '[ "$PEM" = "$EXPECT" ] && echo ok'
+  check "$os: run injects V3" "^ok$" "$out"
+  unset EXPECT
+  runo API_KEY sh -c 'echo "key=$API_KEY"'
+  check "$os: run masks stdout" '^key=\[masked:API_KEY\]$' "$out"
+  ks "$r" run --only API_KEY -- sh -c 'echo "$API_KEY" >&2' 2>"$tmp/run.err" >"$tmp/run.out"
+  seen="$seen$(cat "$tmp/run.err" "$tmp/run.out")"
+  check "$os: run masks stderr" '^\[masked:API_KEY\]$' "$(cat "$tmp/run.err")"
+  check "$os: run keeps streams apart" "" "$(cat "$tmp/run.out")"
+  runo PEM sh -c 'echo "$PEM"'
+  check "$os: run multi-line has masked token" '\[masked:PEM\]' "$out"
+  check "$os: run multi-line no leaked line" "" "$(printf '%s' "$out" | grep 'SENTINELline2abc')"
+  runo SHORT sh -c 'echo "$SHORT"'
+  check "$os: run short value not masked" '^abc$' "$out"
+  runo LA,LB sh -c 'echo "$LB $LA"'
+  check "$os: run longest first" '^\[masked:LB\] \[masked:LA\]$' "$out"
+  runo API_KEY sh -c 'printf "%s" "$API_KEY"'
+  check "$os: run no trailing newline" '^\[masked:API_KEY\]$' "$out"
+  runo API_KEY sh -c 'i=0; while [ $i -lt 5000 ]; do echo "line $i $API_KEY"; i=$((i+1)); done'
+  check "$os: run burst count" "^5000$" "$(printf '%s\n' "$out" | grep -c '^line [0-9]* \[masked:API_KEY\]$')"
+  check "$os: run burst no leak" "^0$" "$(printf '%s\n' "$out" | grep -c SENTINEL)"
+  runo API_KEY sh -c 'exit 7'; check_rc "$os: run exit code kept" "7" "$rc"
+  runo API_KEY sh -c 'exit 0'; check_rc "$os: run exit 0" "0" "$rc"
+  runo API_KEY no-such-command-keel; check_rc "$os: run missing command 127" "127" "$rc"
+  cap ks "$r" run -- sh -c 'touch ran'
+  check_rc "$os: run missing secret exit 3" "3" "$rc"
+  check "$os: run missing machine line" "keel-secret: needs-developer: missing" "$(printf '%s\n' "$out" | sed -n 1p)"
+  check "$os: run missing lists names" "^missing: MISSING1 MISSING2$" "$out"
+  check "$os: run missing dev commands" "keel-secret set MISSING2$" "$out"
+  [ ! -e "$r/ran" ]; check_rc "$os: run missing secret runs nothing" "0" "$?"
+  runo API_KEY sh -c 'echo "[${PEM:-}][${API_KEY:+set}]"'
+  check "$os: run --only exports only listed" '^\[\]\[set\]$' "$out"
+  runo NOT_IN_MANIFEST true; check_rc "$os: run --only unknown name exit 3" "3" "$rc"
+  runo API_KEY sh -c 'echo "${KEEL_MASK_DATA:-none}"'
+  check "$os: run masker data not in child env" '^none$' "$out"
+  KEEL_MASK_DATA=SENTINELinherited runo API_KEY sh -c 'echo "${KEEL_MASK_DATA:-none}"'
+  check "$os: run strips inherited masker data" '^none$' "$out"
+  cap ks "$r" run --only 'API_KEY,bad SENTINELx' -- true
+  check_rc "$os: run bad --only name exit 2" "2" "$rc"
+  check "$os: run bad --only reported by position" "position 2" "$out"
+  cap ks "$tmp/plain" run -- true; check_rc "$os: run no names exit 2" "2" "$rc"
+  check "$os: run no names message" "no secrets to inject" "$out"
+  cap ks "$r" run --only API_KEY; check_rc "$os: run without command exit 2" "2" "$rc"
+  cap ks "$r" run --only API_KEY SENTINELarg true; check_rc "$os: run stray arg exit 2" "2" "$rc"
+  check "$os: run stray arg by position" "unexpected argument #3" "$out"
+  printf 'in\n' | ks "$r" run --only API_KEY -- cat >"$tmp/run.out" 2>&1
+  check "$os: run passes stdin through" "^in$" "$(cat "$tmp/run.out")"
+  check "$os: run leaves no temp dir" "" "$(ls "$tmp/rt-$os")"
+  (cd "$r" && TMPDIR="$tmp/rt-$os" exec "$ROOT/bin/keel-secret" run --only API_KEY -- sleep 30) >/dev/null 2>&1 & rpid=$!
+  sleep 1
+  check "$os: run temp dir while running" "." "$(ls "$tmp/rt-$os")"
+  kill -TERM "$rpid"; wait "$rpid" 2>/dev/null; check_rc "$os: run TERM exits 143" "143" "$?"
+  check "$os: run TERM leaves no temp dir" "" "$(ls "$tmp/rt-$os")"
 done
 
 # macos: sandboxed write and delete, failed write over an existing item
