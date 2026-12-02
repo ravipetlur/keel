@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Shared helpers for keel-secret: project identity, manifest, errors.
 # Sourced by bin/keel-secret after it sets KS_HOME. Must stay bash 3.2 compatible.
+KS_TRAIL=; IMP_WARN=   # never inherited from the environment
+unset CDPATH       # a CDPATH makes cd print the directory and break path lookups
 
 ks_die() { # code, message
   printf 'keel-secret: %s\n' "$2" >&2
@@ -131,7 +133,19 @@ ks_manifest_add() { # name, [note]
 ks_self() { printf '%s/bin/keel-secret\n' "$KS_HOME"; }
 
 ks_quote() { # shell-quote one word; leave plain words readable
+  local LC_ALL=C
   case "$1" in
+    *[!\ -~]*)
+      # A byte outside printable ASCII (a control or non-ASCII byte): never send it raw to a terminal.
+      local h b out="\$'"
+      for h in $(printf '%s' "$1" | od -An -tx1 -v); do
+        b=$((16#$h))
+        if [ "$b" -eq 92 ]; then out="$out\\\\"
+        elif [ "$b" -eq 39 ]; then out="$out\\'"
+        elif [ "$b" -ge 32 ] && [ "$b" -le 126 ]; then out="$out$(printf "\\x$h")"
+        else out="$out\\x$h"; fi
+      done
+      printf "%s'" "$out" ;;
     ''|*[!A-Za-z0-9_./:=@%+-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
     *) printf '%s' "$1" ;;
   esac

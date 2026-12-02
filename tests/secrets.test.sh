@@ -391,12 +391,12 @@ export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/store-sb"
 cd "$odd" && capin "$V1" env KEEL_FAKE_SANDBOX=1 "$ROOT/bin/keel-secret" set API_KEY --stdin; cd "$ROOT"
 check_rc "macos: sandbox write exit 3" "3" "$rc"
 check "macos: sandbox machine line" "keel-secret: needs-developer: sandbox" "$(printf '%s\n' "$out" | sed -n 1p)"
-check "macos: sandbox dev command" "cd '" "$out"
+check "macos: sandbox dev command" "cd [$]'" "$out"
 capin "$V1" ks "$odd" set API_KEY --stdin
 cap env KEEL_FAKE_SANDBOX=1 bash -c 'cd "$1" && "$2" rm API_KEY' _ "$odd" "$ROOT/bin/keel-secret"
 check_rc "macos: sandbox rm exit 3" "3" "$rc"
 check "macos: sandbox rm machine line" "keel-secret: needs-developer: sandbox" "$(printf '%s\n' "$out" | sed -n 1p)"
-check "macos: sandbox rm dev command" "cd '" "$out"
+check "macos: sandbox rm dev command" "cd [$]'" "$out"
 check "macos: sandbox rm kept item" "same" "$(rt "$odd" API_KEY "$V1")"
 capin "$V2" env KEEL_FAKE_WRITE_FAIL=1 bash -c 'cd "$1" && "$2" set API_KEY --stdin' _ "$odd" "$ROOT/bin/keel-secret"
 check_rc "macos: failed write over existing exits 1" "1" "$rc"
@@ -548,7 +548,7 @@ for os in macos linux windows; do
   check "import $os: warning for empty value line" "line 10" "$(cat "$tmp/imp.err")"
   check "import $os: warnings carry no value or key" "" "$(grep -e SENTINEL -e 'bad-key' -e EMPTY "$tmp/imp.err")"
   check "import $os: summary" "imported 5 secrets from $IMPENV: A_KEY, B_KEY, C_KEY, D_KEY, PEM" "$(cat "$tmp/imp.out")"
-  check "import $os: skipped lines are counted, file not called deletable" "2 lines were skipped; fix them before deleting $IMPENV\\." "$(cat "$tmp/imp.out")"
+  check "import $os: skipped lines are counted, file not called deletable" "2 entries were skipped; fix them before deleting $IMPENV\\." "$(cat "$tmp/imp.out")"
   check "import $os: stdout has no stored lines" "" "$(grep '^stored' "$tmp/imp.out")"
   check "import $os: file unchanged" "$sum1" "$(cksum < "$IMPENV")"
   check "import $os: manifest has the 5 names" "A_KEY B_KEY C_KEY D_KEY PEM" "$(grep -v '^#' "$p/.keel/secrets" | tr '\n' ' ' | sed 's/ $//')"
@@ -584,18 +584,33 @@ for os in macos linux windows; do
   check "import $os: invalid key multi-line leaks no name" "" "$(grep -e ZZTOP "$p/.keel/secrets"; printf '%s' "$out" | grep ZZTOP)"
   check "import $os: invalid key warns once at start line" "line 1: invalid name" "$out"
   # I3: text after a closing quote, unclosed quote swallowing later keys
-  printf 'A_Q="abcabcabc\nB_Q=secretBBB1\nC_Q="secretCCC1"\nD_Q=secretDDD1\nJ_Q="{"a":1}"\nL_Q='"'"'it'"'"'s'"'"'\n' > "$tmp/i3.env"
+  printf 'PRE_Q=prepreprep1\nA_Q="abcabcabc\nB_Q=secretBBB1\nC_Q="secretCCC1"\nD_Q=secretDDD1\n' > "$tmp/i3.env"
   cap ks "$p" import "$tmp/i3.env"
-  check "import $os: swallowed values not stored" "imported 1 secret from .*: D_Q$" "$out"
-  check "import $os: swallow warns with start line" "line 1: unexpected text" "$out"
-  check "import $os: json-ish quote warns" "line 5: unexpected text" "$out"
-  check "import $os: apostrophe warns" "line 6: unexpected text" "$out"
-  check "import $os: skipped lines are not called deletable" "fix them before deleting" "$out"
-  check "import $os: nothing leaked into manifest" "" "$(grep -e A_Q -e B_Q -e C_Q -e J_Q -e L_Q "$p/.keel/secrets")"
+  check "import $os: stops at the quote error, keeps earlier entries" "imported 1 secret from .*: PRE_Q$" "$out"
+  check "import $os: stop warning names the start line" "stopped at line 2: unbalanced quote; nothing after it was imported" "$out"
+  check "import $os: skipped entries are not called deletable" "1 entry was skipped; fix it before deleting" "$out"
+  check "import $os: nothing after the quote error in manifest" "" "$(grep -e A_Q -e B_Q -e C_Q -e D_Q "$p/.keel/secrets")"
+  for bad in 'J_Q="{"a":1}"' "L_Q='it's'"; do
+    printf 'PRE_Q=prepreprep1\n%s\nD_Q=secretDDD1\n' "$bad" > "$tmp/i3d.env"
+    cap ks "$p" import "$tmp/i3d.env"
+    check "import $os: stray text after quote stops at line 2" "stopped at line 2" "$out"
+    check "import $os: nothing after stray quote imported" "" "$(printf '%s' "$out" | grep D_Q)"
+  done
+  # OOS1: PEM body lines after a skipped quote never become names
+  printf 'A="abc\nPEM="-----BEGIN-----\nMIIBsecretbody\nQK7Z==\n-----END-----"\nD=xxxxxxxxx\n' > "$tmp/oos1.env"
+  cap ks "$p" import "$tmp/oos1.env"
+  check "import $os: PEM repro warns" "stopped at line 1: unbalanced quote" "$out"
+  check "import $os: PEM repro leaks no QK7Z" "" "$(printf '%s' "$out" | grep QK7Z; grep QK7Z "$p/.keel/secrets")"
+  check "import $os: PEM repro imports nothing after" "" "$(grep -x D "$p/.keel/secrets")"
+  check "import $os: PEM repro stored nothing" "" "$(rt "$p" QK7Z x; rt "$p" D xxxxxxxxx)"
+  # N3: CDPATH and a leading dash
+  mkdir -p "$p/-dash"; printf 'DASH2_KEY=dashdash12\n' > "$p/-dash/x.env"
+  cap bash -c 'cd "$1" && CDPATH="$1" "$2" import -dash/x.env' _ "$p" "$ROOT/bin/keel-secret"
+  check "import $os: leading-dash dir with CDPATH" "imported 1 secret" "$out"
   printf 'U_Q="never closed\nV_Q=vvvvvvvv1\n' > "$tmp/i3b.env"
   cap ks "$p" import "$tmp/i3b.env"
   check_rc "import $os: unclosed quote at EOF stores nothing" "1" "$rc"
-  check "import $os: unclosed quote warns" "line 1: quoted value is never closed" "$out"
+  check "import $os: unclosed quote warns" "stopped at line 1: unbalanced quote" "$out"
   printf 'T_Q="ok1ok1ok1"   # trailing comment\n' > "$tmp/i3c.env"
   cap ks "$p" import "$tmp/i3c.env"; check "import $os: comment after closing quote ok" "imported 1 secret" "$out"
   # escapes inside double quotes, exact whitespace on a multi-line first line
@@ -640,6 +655,54 @@ cap ks "$tmp/i-big" import "$tmp/big.env"
 check_rc "import: too large exit 1" "1" "$rc"
 check "import: too large message" "too large for" "$out"
 check "import: too large lists what was stored" "^already stored: OK_FIRST$" "$out"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
+
+# round 2: terminal-safe quoting, quote-error stop, linear parsing, stray env, manifest guard
+w=$'a\xc2\x9bb'
+q="$(lib "$tmp/proj" ks_quote "$w")"
+check_rc "quote: C1 byte shown as an escape" '$'"'"'a\xc2\x9bb'"'" "$q"
+[ -z "$(printf '%s' "$q" | LC_ALL=C grep "$(printf '\233')")" ]; check_rc "quote: no raw 0x9B in output" "0" "$?"
+check "quote: round trip through bash" "$(printf '%s' "$w" | od -An -tx1 -v | tr -d ' \n')" "$(bash -c 'printf %s '"$q" | od -An -tx1 -v | tr -d ' \n')"
+if command -v zsh >/dev/null 2>&1; then
+  check "quote: round trip through zsh" "$(printf '%s' "$w" | od -An -tx1 -v | tr -d ' \n')" "$(zsh -c 'printf %s '"$q" | od -An -tx1 -v | tr -d ' \n')"
+fi
+w2=$'x\\y\'z\033\n!'
+q2="$(lib "$tmp/proj" ks_quote "$w2")"
+check "quote: backslash, quote, ESC and newline round trip" "$(printf '%s' "$w2" | od -An -tx1 -v | tr -d ' \n')" "$(bash -c 'printf %s '"$q2" | od -An -tx1 -v | tr -d ' \n')"
+check_rc "quote: plain word untouched" "plain/a.b" "$(lib "$tmp/proj" ks_quote plain/a.b)"
+check_rc "quote: printable word with space keeps single quotes" "'a b'" "$(lib "$tmp/proj" ks_quote 'a b')"
+
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/istore-r2" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+# a project folder with a non-ASCII name still imports; the developer command round-trips
+soc="$tmp/sociét"; git init -q "$soc"; printf 'SOC_KEY=socsocsoc12\n' > "$soc/.env"
+cap env KEEL_FAKE_SANDBOX=1 bash -c 'cd "$1" && "$2" import .env' _ "$soc" "$ROOT/bin/keel-secret"
+check_rc "import: non-ASCII folder sandbox exit 3" "3" "$rc"
+check_rc "import: no raw non-ASCII byte in the developer command" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c '[^ -~]' | tr -d ' ' | sed 's/^[1-9].*/1/' | sed 's/^0$/0/')"
+devcmd="$(printf '%s\n' "$out" | grep '^  cd ' | sed 's/^  //')"
+cap bash -c "$devcmd"
+check_rc "import: non-ASCII developer command round trip" "0" "$rc"
+check "import: non-ASCII summary uses escapes" 'imported 1 secret from \$'"'" "$out"
+cap ks "$tmp/proj" import $'t\n'; check_rc "import: newline in path refused" "1" "$rc"
+# a symlinked parent folder whose real name carries a C1 byte
+mkdir -p "$tmp/c1$(printf '\302\233')dir"; ln -s "$tmp/c1$(printf '\302\233')dir" "$tmp/c1link"
+printf 'C1_KEY=c1c1c1c1c1\n' > "$tmp/c1link/f.env"
+cap ks "$tmp/proj" import "$tmp/c1link/f.env"
+check_rc "import: C1 parent folder imports" "0" "$rc"
+check "import: C1 parent folder shown escaped" "0" "$(printf '%s' "$out" | LC_ALL=C grep -c "$(printf '\233')")"
+# N2: stray environment never reaches output
+cap env KS_TRAIL=LEAKME IMP_WARN=LEAKME2 "$ROOT/bin/keel-secret" rm bad-name
+check "env: KS_TRAIL not printed" "" "$(printf '%s' "$out" | grep LEAKME)"
+# N4: a symlinked .keel stops the import before anything is stored
+git init -q "$tmp/i-lk"; mkdir -p "$tmp/i-lk-dir"; ln -s "$tmp/i-lk-dir" "$tmp/i-lk/.keel"
+printf 'LK_KEY=lklklklk12\n' > "$tmp/lk.env"
+cap ks "$tmp/i-lk" import "$tmp/lk.env"
+check_rc "import: symlinked .keel exit 1" "1" "$rc"
+check "import: symlinked .keel stores nothing" "" "$(rt "$tmp/i-lk" LK_KEY lklklklk12)"
+# OOS2: an unclosed quote followed by thousands of lines is parsed in linear time
+{ printf 'A="abc\n'; i=0; while [ $i -lt 5000 ]; do printf 'line%d\n' "$i"; i=$((i+1)); done; } > "$tmp/long.env"
+SECONDS=0; cap ks "$tmp/proj" import "$tmp/long.env"; el=$SECONDS
+check "import: long unclosed quote warns" "stopped at line 1" "$out"
+[ "$el" -le 5 ]; check_rc "import: long unclosed quote is fast (${el}s)" "0" "$?"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
 
 # nothing derived from any value in any output captured above

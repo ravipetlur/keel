@@ -3,35 +3,47 @@
 #   (empty) 037 Wtext   a warning; text names a line number only, never a key or a value
 #   (empty) 037 E<n>    terminator: the parse finished; n entries were skipped
 # Nothing is written to stderr, so the caller decides when warnings are shown.
+# After the first quote error nothing later in the file is imported: a bad quote makes every
+# following line ambiguous (it may be inside another key's quoted value).
 # Run with LC_ALL=C. Must work in BSD awk, mawk and gawk.
 
 function emit(name, val) { printf "%s%s%s%s", name, US_CH, val, RS_CH }
 
 function warn(n, msg) { emit("", "Wline " n ": " msg); SKIPPED++ }
 
+function stop(n) {
+  emit("", "Wstopped at line " n ": unbalanced quote; nothing after it was imported")
+  SKIPPED++; stopped = 1; inq = 0; skip = 0
+}
+
 function ltrim(s) { sub(/^[ \t]+/, "", s); return s }
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
 
-# Decode the text after an opening quote q. Sets DEC; returns the index of the closing quote or 0.
-function unquote(q, s,   i, c, d, len, out) {
+# Decode one more piece (the text after an opening quote, or a continuation line) into DEC,
+# carrying the state in q (quote kind) and escp (a backslash is pending). Each byte is
+# looked at once, so a long value costs time linear in its length.
+# Returns the index of the closing quote in s, or 0 if the value goes on.
+function feed(s,   i, c, len, out) {
   len = length(s)
   if (q == "'") {
     i = index(s, "'")
-    if (i) DEC = substr(s, 1, i - 1)
-    return i
+    if (i) { DEC = DEC substr(s, 1, i - 1); return i }
+    DEC = DEC s
+    return 0
   }
   out = ""
   for (i = 1; i <= len; i++) {
     c = substr(s, i, 1)
-    if (c == "\\" && i < len) {
-      d = substr(s, i + 1, 1)
-      if (d == "n") out = out "\n"
-      else if (d == "\"" || d == "\\" || d == "$") out = out d
-      else out = out c d
-      i++
-    } else if (c == "\"") { DEC = out; return i }
+    if (escp) {
+      if (c == "n") out = out "\n"
+      else if (c == "\"" || c == "\\" || c == "$") out = out c
+      else out = out "\\" c
+      escp = 0
+    } else if (c == "\\") escp = 1
+    else if (c == "\"") { DEC = DEC out; return i }
     else out = out c
   }
+  DEC = DEC out
   return 0
 }
 
@@ -45,21 +57,23 @@ function store(n, key, val) {
 
 # A quoted value just closed at index at of s: only whitespace or a # comment may follow.
 function finish(at, s) {
-  if (substr(s, at + 1) !~ /^[ \t]*(#.*)?$/) {
-    if (!skip) warn(startn, "unexpected text after the closing quote, skipped")
-  } else if (!skip) store(startn, key, DEC)
+  if (substr(s, at + 1) !~ /^[ \t]*(#.*)?$/) { stop(startn); return }
+  if (!skip) store(startn, key, DEC)
   inq = 0; skip = 0
 }
 
-BEGIN { RS_CH = sprintf("%c", 30); US_CH = sprintf("%c", 31); inq = 0; skip = 0 }
+BEGIN { RS_CH = sprintf("%c", 30); US_CH = sprintf("%c", 31); inq = 0; skip = 0; stopped = 0 }
+
+stopped { next }
 
 {
   line = $0
   sub(/\r$/, "", line)
   if (inq) {
-    raw = raw "\n" line
-    at = unquote(q, raw)
-    if (at) finish(at, raw)
+    if (escp) { DEC = DEC "\\"; escp = 0 }
+    DEC = DEC "\n"
+    at = feed(line)
+    if (at) finish(at, line)
     next
   }
   line = ltrim(line)
@@ -73,9 +87,10 @@ BEGIN { RS_CH = sprintf("%c", 30); US_CH = sprintf("%c", 31); inq = 0; skip = 0 
   if (key !~ /^[A-Z_][A-Z0-9_]*$/) { warn(NR, "invalid name, skipped"); skip = 1 }
   c = substr(rest, 1, 1)
   if (c == "'" || c == "\"") {
-    q = c; raw = substr(rest, 2); startn = NR
-    at = unquote(q, raw)
-    if (at) finish(at, raw)
+    q = c; startn = NR; DEC = ""; escp = 0
+    rest = substr(rest, 2)
+    at = feed(rest)
+    if (at) finish(at, rest)
     else inq = 1
     next
   }
@@ -87,7 +102,7 @@ BEGIN { RS_CH = sprintf("%c", 30); US_CH = sprintf("%c", 31); inq = 0; skip = 0 
 }
 
 END {
-  if (inq && !skip) warn(startn, "quoted value is never closed, skipped")
+  if (inq) stop(startn)
   for (i = 1; i <= COUNT; i++) emit(ORDER[i], VAL[ORDER[i]])
   emit("", "E" SKIPPED + 0)
 }
