@@ -76,7 +76,7 @@ case "${1:-}" in
     f="$store/$(key "$S" "$A")"
     [ -f "$f" ] || exit 44
     [ "${KEEL_FAKE_DEL_FAIL:-}" = 1 ] && { echo "security: SecKeychainItemDelete: User interaction is not allowed." >&2; exit 1; }
-    rm -f "$f"
+    rm -f "$f" "$f.label"
     ;;
   *) echo "fake security: unsupported: ${1:-}" >&2; exit 2 ;;
 esac

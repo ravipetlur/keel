@@ -11,10 +11,20 @@ ks_dialog_text() { # name label why
   printf '%s' "$t"$'\n\n'"It is stored in your OS keychain and never shown to the AI."
 }
 
-_d_macos() { # text
-  local errf out rc code
+# Preconditions shared by ks_dialog and ks_dialog_available: 0, or 11 when no dialog can open.
+_d_pre_macos() {
   [ -z "${SSH_CONNECTION:-}" ] || return 11
   command -v osascript >/dev/null 2>&1 || return 11
+}
+
+_d_pre_linux() {
+  [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || return 11
+  command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1 || return 11
+}
+
+_d_macos() { # text
+  local errf out rc code
+  _d_pre_macos || return 11
   errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX" 2>/dev/null)" || return 11
   out="$(osascript - "$1" 2>"$errf" <<'APPLESCRIPT'
 on run argv
@@ -39,7 +49,7 @@ APPLESCRIPT
 
 _d_linux() { # text
   local out rc errf t
-  [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || return 11
+  _d_pre_linux || return 11
   # zenity may read Pango markup and kdialog may detect Qt rich text; swap the markup characters so
   # the text shows the same either way and can't restyle or hide part of the prompt.
   t="$(printf '%s' "$1" | tr '<>&' '()+'; printf x)"; t="${t%x}"
@@ -95,6 +105,17 @@ ks_dialog() { # name label why
     macos) _d_macos "$text" ;;
     linux) _d_linux "$text" ;;
     windows) _d_windows "$text" ;;
+    *) return 11 ;;
+  esac
+}
+
+# ks_dialog_available: shows nothing. 0 when a dialog can probably open, 11 when it can't (headless).
+# A sandbox can't be detected without trying, so 0 on macOS still means "unless sandboxed".
+ks_dialog_available() {
+  case "$(ks_os)" in
+    macos) _d_pre_macos ;;
+    linux) _d_pre_linux ;;
+    windows) return 0 ;;
     *) return 11 ;;
   esac
 }

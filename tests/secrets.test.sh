@@ -773,6 +773,95 @@ mkdir -p "$tmp/okroot"; out="$(cd "$tmp/okroot" && printf 'abcdefgh1' | "$ROOT/b
 check_rc "root: a normal non-git folder still works" "0" "$rc"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE
 
+# doctor
+for os in macos linux windows; do
+  export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/doc-$os"
+  git init -q "$tmp/doc-p-$os"; p="$tmp/doc-p-$os"
+  mkdir -p "$p/.keel"; printf 'AAA_KEY\nBBB_KEY\n' > "$p/.keel/secrets"
+  out="$(cd "$p" && env -u SSH_CONNECTION DISPLAY=:99 "$ROOT/bin/keel-secret" doctor 2>&1)"; rc=$?; seen="$seen$out"
+  check_rc "doctor $os: healthy exit 0" "0" "$rc"
+  check "doctor $os: os line" "^os: $os$" "$out"
+  check "doctor $os: store ready" "^store ready: yes$" "$out"
+  check "doctor $os: round trip ok" "^round trip: ok$" "$out"
+  check "doctor $os: project" "^project: doc-p-$os$" "$out"
+  check "doctor $os: manifest" "^manifest: .*/.keel/secrets (2 names)$" "$out"
+  case "$os" in
+    macos) check "doctor $os: dialog" "^dialog: available (unless sandboxed)$" "$out" ;;
+    *) check "doctor $os: dialog" "^dialog: available$" "$out" ;;
+  esac
+  # the fake store holds no leftover item, named by the probe account (hex-encoded in file names or not)
+  probe_left=
+  for f in "$KEEL_FAKE_STORE"/*; do
+    [ -e "$f" ] || continue
+    case "$(basename "$f")" in
+      *"$(printf 'KEEL_DOCTOR_PROBE' | od -An -tx1 -v | tr -d ' \n')"*|*KEEL_DOCTOR_PROBE*) probe_left=left ;;
+    esac
+  done
+  check "doctor $os: no probe left" "" "$probe_left"
+  check "doctor $os: store empty after doctor" "0" "$(ls -A "$KEEL_FAKE_STORE" 2>/dev/null | grep -v '^calls$' | grep -c .)"
+done
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/doc-sb"
+out="$(cd "$tmp/doc-p-macos" && env KEEL_FAKE_SANDBOX=1 "$ROOT/bin/keel-secret" doctor 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "doctor macos: sandbox exit 4" "4" "$rc"
+check "doctor macos: sandbox round trip" "^round trip: blocked by sandbox$" "$out"
+export KEEL_SECRET_OS=linux KEEL_FAKE_STORE="$tmp/doc-nd"
+out="$(cd "$tmp/doc-p-linux" && env KEEL_FAKE_NO_DBUS=1 "$ROOT/bin/keel-secret" doctor 2>&1)"; rc=$?; seen="$seen$out"
+check_rc "doctor linux: no dbus exit 4" "4" "$rc"
+check "doctor linux: names the fix" "^store ready: .*keyring" "$out"
+check "doctor linux: round trip not run" "^round trip: not run" "$out"
+out="$(cd "$tmp/doc-p-linux" && env -u DISPLAY -u WAYLAND_DISPLAY "$ROOT/bin/keel-secret" doctor 2>&1)"; rc=$?
+check "doctor linux: headless dialog" "^dialog: unavailable: headless$" "$out"
+check_rc "doctor linux: headless dialog alone still exit 0" "0" "$rc"
+git init -q "$tmp/doc-none"
+out="$(cd "$tmp/doc-none" && "$ROOT/bin/keel-secret" doctor 2>&1)"
+check "doctor: no manifest" "^manifest: none$" "$out"
+out="$(cd "$tmp/doc-none" && "$ROOT/bin/keel-secret" doctor extra 2>&1)"; rc=$?
+check_rc "doctor: extra argument exit 2" "2" "$rc"
+check "doctor: no echoed argument" "" "$(printf '%s' "$out" | grep extra)"
+oddd="$tmp/doc space"; git init -q "$oddd"
+out="$(cd "$oddd" && "$ROOT/bin/keel-secret" doctor 2>&1)"
+check "doctor: odd folder quoted" "^project: 'doc space'$" "$out"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE
+
+# install
+ih="$tmp/ihome"; icc="$tmp/icc"; mkdir -p "$ih" "$icc/plugins/cache/m/keel/0.3.0/bin" "$icc/plugins/cache/m/keel/0.4.0/bin" "$icc/plugins/cache/m/keel/0.10.0/bin"
+for v in 0.3.0 0.4.0 0.10.0; do printf '#!/bin/sh\necho "%s $*"\n' "$v" > "$icc/plugins/cache/m/keel/$v/bin/keel-secret"; chmod 755 "$icc/plugins/cache/m/keel/$v/bin/keel-secret"; done
+cap env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" PATH="/usr/bin:/bin" "$ROOT/bin/keel-secret" install
+check_rc "install: exit 0" "0" "$rc"
+check "install: PATH hint" "export PATH=" "$out"
+check "install: names the file" ".local/bin/keel-secret" "$out"
+if [ "$(uname -s)" = Darwin ]; then m="$(stat -f %Lp "$ih/.local/bin/keel-secret")"; dm="$(stat -f %Lp "$ih/.local/bin")"; else m="$(stat -c %a "$ih/.local/bin/keel-secret")"; dm="$(stat -c %a "$ih/.local/bin")"; fi
+check "install: shim mode 755" "^755$" "$m"
+check "install: dir mode 755" "^755$" "$dm"
+check "install: marker on line 2" "^# keel-secret shim$" "$(sed -n 2p "$ih/.local/bin/keel-secret")"
+check "install: shim picks the last version (sort -V)" "^0.10.0 a b$" "$(cd "$tmp" && env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$ih/.local/bin/keel-secret" a b)"
+ln -s "$ih/.local/bin/keel-secret" "$tmp/shim-link"
+check "install: shim works via symlink from /" "^0.10.0 x$" "$(cd / && env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$tmp/shim-link" x)"
+out="$(env HOME="$ih" CLAUDE_CONFIG_DIR="$tmp/nocc" "$ih/.local/bin/keel-secret" x 2>&1)"; rc=$?
+check_rc "install: shim without keel exit 1" "1" "$rc"
+check "install: shim without keel says so" "keel is not installed" "$out"
+cap env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" PATH="$ih/.local/bin:/usr/bin:/bin" "$ROOT/bin/keel-secret" install
+check_rc "install: idempotent" "0" "$rc"
+check "install: no PATH hint when on PATH" "" "$(printf '%s' "$out" | grep 'export PATH')"
+# refuses a foreign file, a file with the marker on the wrong line, and a symlink
+printf '#!/bin/sh\necho mine\n' > "$ih/.local/bin/keel-secret"; cp "$ih/.local/bin/keel-secret" "$tmp/foreign"
+cap env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$ROOT/bin/keel-secret" install
+check_rc "install: refuses foreign file" "1" "$rc"
+check "install: foreign file unchanged" "" "$(cmp "$tmp/foreign" "$ih/.local/bin/keel-secret" 2>&1)"
+printf '# keel-secret shim\n#!/bin/sh\n' > "$ih/.local/bin/keel-secret"
+cap env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$ROOT/bin/keel-secret" install
+check_rc "install: marker on line 1 refused" "1" "$rc"
+rm -f "$ih/.local/bin/keel-secret"; printf 'victim\n' > "$tmp/victim"; ln -s "$tmp/victim" "$ih/.local/bin/keel-secret"
+cap env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$ROOT/bin/keel-secret" install
+check_rc "install: refuses a symlink" "1" "$rc"
+check "install: symlink target untouched" "^victim$" "$(cat "$tmp/victim")"
+cap env HOME="$ih" "$ROOT/bin/keel-secret" install extra
+check_rc "install: extra argument exit 2" "2" "$rc"
+# install needs no project: run from a folder with a control character in its name
+mkdir -p "$tmp/inl"$'\n'; rm -f "$ih/.local/bin/keel-secret"
+out="$(cd "$tmp/inl"$'\n' && env HOME="$ih" CLAUDE_CONFIG_DIR="$icc" "$ROOT/bin/keel-secret" install 2>&1)"; rc=$?
+check_rc "install: needs no project" "0" "$rc"
+
 # nothing derived from any value in any output captured above
 leaked=
 for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "keel-b64:$(printf '%s' "$V2" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$V3" | base64 | tr -d '\n')" "keel-b64:$(printf '%s' "$LONGU" | base64 | tr -d '\n')"; do
