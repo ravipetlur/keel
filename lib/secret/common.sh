@@ -2,6 +2,7 @@
 # Shared helpers for keel-secret: project identity, manifest, errors.
 # Sourced by bin/keel-secret after it sets KS_HOME. Must stay bash 3.2 compatible.
 KS_WARNS=; IMP_WARN=; KS_STORED=   # import's pending output; never inherited from the environment
+KS_ROOT_C=; KS_ID_C=               # the root and project id, once worked out; never inherited either
 
 # keel-secret works on bytes (values, notes, paths), so bash and every tool it runs for that (awk, sed,
 # tr, cut, wc, grep) use the C locale: byte counts, byte ranges, byte-exact masking. Under a UTF-8
@@ -63,14 +64,17 @@ ks_valid_name() {
 }
 
 # The project root. Captured with a sentinel so a trailing newline can't be lost; a root with a
-# control byte is refused, so every `$(ks_root)` caller can trust the result.
+# control byte is refused, so every `$(ks_root)` caller can trust the result. Worked out once: the
+# first call (in keel-secret's own shell) keeps it for every later `$(ks_root)`.
 ks_root() {
   local r
+  if [ -n "$KS_ROOT_C" ]; then printf '%s\n' "$KS_ROOT_C"; return 0; fi
   if r="$(git rev-parse --show-toplevel 2>/dev/null && printf x)"; then :
   else r="$(pwd -P; printf x)"; fi
   r="${r%x}"; r="${r%$'\n'}"
   [ "$(printf '%s' "$r" | LC_ALL=C tr -d '\000-\037\177' | LC_ALL=C wc -c | tr -d ' ')" = "$(printf '%s' "$r" | LC_ALL=C wc -c | tr -d ' ')" ] \
     || ks_die 1 "the project folder path has control characters; rename it: $(ks_quote "$r")"
+  KS_ROOT_C=$r
   printf '%s\n' "$r"
 }
 
@@ -79,38 +83,66 @@ ks_sha256() { # stdin -> hex digest
   else sha256sum | cut -d' ' -f1; fi
 }
 
+# _ks_read_id IDFILE: prints the valid id it holds, or dies.
+_ks_read_id() {
+  local id
+  [ -f "$1" ] && [ -r "$1" ] || ks_die 1 "can't read $(ks_quote "$1")"
+  id="$(head -c 64 "$1" 2>/dev/null)"
+  id="${id%%[[:space:]]*}"
+  case "$id" in
+    *[!0-9a-f]*|'') ks_die 1 "$(ks_quote "$1") is not a valid project id" ;;
+  esac
+  [ "${#id}" -eq 16 ] || ks_die 1 "$(ks_quote "$1") is not a valid project id"
+  printf '%s\n' "$id"
+}
+
+# The project id. Worked out once, like the root (ks_id_init keeps it in keel-secret's own shell).
 ks_project_id() {
-  local common idfile id
+  local common idfile id err k
+  if [ -n "$KS_ID_C" ]; then printf '%s\n' "$KS_ID_C"; return 0; fi
   if common="$(git rev-parse --git-common-dir 2>/dev/null)" && [ -n "$common" ]; then
     ks_realdir "$common" || ks_die 1 "can't read the git directory"
     common="$KS_REALDIR"
     idfile="$common/keel-project-id"
     [ -L "$idfile" ] && ks_die 1 "$(ks_quote "$idfile") is a symlink; refusing to use it"
     if [ -e "$idfile" ]; then
-      [ -f "$idfile" ] && [ -r "$idfile" ] || ks_die 1 "can't read $(ks_quote "$idfile")"
-      id="$(head -c 64 "$idfile" 2>/dev/null)"
-      id="${id%%[[:space:]]*}"
-      case "$id" in
-        *[!0-9a-f]*|'') ks_die 1 "$(ks_quote "$idfile") is not a valid project id" ;;
-      esac
-      [ "${#id}" -eq 16 ] || ks_die 1 "$(ks_quote "$idfile") is not a valid project id"
+      id="$(_ks_read_id "$idfile")" || exit $?
     else
       id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-      ( umask 077; printf '%s\n' "$id" > "$idfile" ) 2>/dev/null || ks_die 1 "can't write $(ks_quote "$idfile")"
+      # Two first uses at once (parallel builders in worktrees) must agree: the file is only created
+      # if it doesn't exist yet (noclobber), and the loser of a race reads the winner's id.
+      if ! err="$( ( umask 077; set -C; printf '%s\n' "$id" > "$idfile" ) 2>&1 )"; then
+        if [ -f "$idfile" ] && [ ! -L "$idfile" ]; then
+          k=0   # the winner may not have written its id yet
+          while [ ! -s "$idfile" ] && [ "$k" -lt 50 ]; do sleep 0.1; k=$((k+1)); done
+          id="$(_ks_read_id "$idfile")" || exit $?
+        else
+          case "$err" in
+            *[Oo]peration\ not\ permitted*|*[Rr]ead-only\ file\ system*)
+              ks_needs_dev sandbox "keel-secret could not create this repo's project id, $(ks_quote "$idfile"), probably because of the sandbox." \
+                "Retry outside the sandbox, or ask the developer to run this in their own terminal once:" "  $(ks_dev_cmd doctor)" ;;
+          esac
+          ks_die 1 "can't write $(ks_quote "$idfile")"
+        fi
+      fi
     fi
-    printf '%s\n' "$id"
   else
     local here
     here="$(pwd -P; printf x)"; here="${here%x}"; here="${here%$'\n'}"   # keep a trailing newline in the name
-    printf 'path-%s\n' "$(printf '%s' "$here" | ks_sha256 | cut -c1-16)"
+    id="path-$(printf '%s' "$here" | ks_sha256 | cut -c1-16)"
   fi
+  KS_ID_C=$id
+  printf '%s\n' "$id"
 }
+
+# Work the project id out in keel-secret's own shell, so `$(ks_account …)` reuses it. Exits on failure.
+ks_id_init() { [ -n "$KS_ID_C" ] || ks_project_id >/dev/null || exit $?; }
 
 ks_project_label() { basename "$(ks_root)"; }
 
 ks_account() { # name
   local id
-  id="$(ks_project_id)" || exit 1
+  id="$(ks_project_id)" || exit $?
   printf '%s/%s\n' "$id" "$1"
 }
 

@@ -189,6 +189,46 @@ rt() { # os-agnostic round trip: dir, name, expected
   EXPECT="$3" libeval "$1" 'ks_load_backend; v=$(be_get "$(ks_account '"$2"')"); [ "$v" = "$EXPECT" ] && echo same'
 }
 export KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+# M12: first uses at once (parallel builders in worktrees) agree on one id: noclobber, and a lost race
+# reads the winner's id
+git init -q "$tmp/race"; mkdir -p "$tmp/race-ids"
+for k in 1 2 3 4 5 6 7 8; do (lib "$tmp/race" ks_project_id > "$tmp/race-ids/$k" 2>&1) & done; wait
+check "core: parallel first uses agree on one id" "^1$" "$(cat "$tmp/race-ids"/* | sort -u | grep -c '^[0-9a-f]\{16\}$')"
+check "core: parallel first uses print nothing else" "" "$(cat "$tmp/race-ids"/* | grep -v '^[0-9a-f]\{16\}$')"
+check "core: the id file holds that id" "^$(cat "$tmp/race-ids/1")$" "$(cat "$tmp/race/.git/keel-project-id")"
+# M11: a first-use id write the sandbox blocks is exit 3 sandbox, with a command for the developer.
+# Seatbelt's denial is EPERM; chflags uchg gives the same error on macOS.
+export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/store-idw"
+export PATH="$ROOT/tests/fakes:$PATH"   # fake stores only, never the real one
+git init -q "$tmp/idw"; mkdir -p "$tmp/idw/.keel"; printf 'IDW_K\n' > "$tmp/idw/.keel/secrets"
+if command -v chflags >/dev/null 2>&1 && [ "$win" = 0 ]; then
+  chflags uchg "$tmp/idw/.git"
+  cap ks "$tmp/idw" list
+  chflags nouchg "$tmp/idw/.git"
+else skip_begin "needs chflags (macOS) to make the write fail with EPERM"; fi
+check_rc "core: id write blocked by the sandbox exits 3" "3" "$rc"
+check "core: id write blocked: machine line first" "^keel-secret: needs-developer: sandbox$" "$(printf '%s\n' "$out" | sed -n 1p)"
+check "core: id write blocked: gives the developer a command" "keel-secret' doctor$\|keel-secret doctor$" "$out"
+skip_end
+check "core: no id file after a blocked write" "" "$(ls -A "$tmp/idw/.git" | grep keel-project-id)"
+# any other write failure is a plain error
+if [ "$win" = 0 ] && [ "$(id -u)" != 0 ]; then
+  chmod 555 "$tmp/idw/.git"; cap ks "$tmp/idw" list; chmod 755 "$tmp/idw/.git"
+else skip_begin "POSIX permissions as a non-root user"; fi
+check_rc "core: id write denied (EACCES) exits 1" "1" "$rc"
+check "core: id write denied says it can't write" "can't write .*keel-project-id" "$out"
+skip_end
+# M8: the root and the project id are worked out once per command, not once per name
+mkdir -p "$tmp/gitlog/bin"; realgit="$(command -v git)"
+printf '#!/bin/sh\necho x >> "%s"\nexec "%s" "$@"\n' "$tmp/gitlog/calls" "$realgit" > "$tmp/gitlog/bin/git"; chmod 755 "$tmp/gitlog/bin/git"
+git init -q "$tmp/m8"; mkdir -p "$tmp/m8/.keel"; for k in $(seq 20); do printf 'M8_K%d\n' "$k"; done > "$tmp/m8/.keel/secrets"
+lib "$tmp/m8" ks_project_id >/dev/null
+: > "$tmp/gitlog/calls"; (cd "$tmp/m8" && PATH="$tmp/gitlog/bin:$PATH" "$ROOT/bin/keel-secret" list >/dev/null 2>&1)
+check "core: list of 20 names runs git at most 4 times ($(wc -l < "$tmp/gitlog/calls" | tr -d ' '))" "^[1-4]$" "$(wc -l < "$tmp/gitlog/calls" | tr -d ' ')"
+: > "$tmp/gitlog/calls"; (cd "$tmp/m8" && PATH="$tmp/gitlog/bin:$PATH" "$ROOT/bin/keel-secret" run -- true 2>/dev/null)
+check "core: run of 20 names runs git at most 4 times ($(wc -l < "$tmp/gitlog/calls" | tr -d ' '))" "^[1-4]$" "$(wc -l < "$tmp/gitlog/calls" | tr -d ' ')"
+unset KEEL_SECRET_OS KEEL_FAKE_STORE
+
 for os in macos linux windows; do
   export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/store-$os"
   rm -rf "$KEEL_FAKE_STORE"
