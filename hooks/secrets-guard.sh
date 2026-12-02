@@ -70,24 +70,25 @@ glob_one() {
   done
   return 1
 }
-# The Grep tool's glob. Claude Code may hand rg several globs from it, split on whitespace and on
-# commas outside {...}, so GG holds the glob as given and, when it splits, each piece.
-grep_globs() {  # glob → GG
-  local g=$1 i=0 n=${#1} c cur= br=0 split=0
-  GG=(); [ -n "$g" ] || return 0
-  GG+=("$g")
-  while [ $i -lt $n ]; do
-    c=${g:$i:1}
-    case "$c" in
-      ' '|$'\t'|$'\n'|$'\r') split=1; [ -n "$cur" ] && GG+=("$cur"); cur= ;;
-      ',') if [ $br -eq 0 ]; then split=1; [ -n "$cur" ] && GG+=("$cur"); cur=; else cur="$cur$c"; fi ;;
-      '{') br=$((br+1)); cur="$cur$c" ;;
-      '}') [ $br -gt 0 ] && br=$((br-1)); cur="$cur$c" ;;
-      *) cur="$cur$c" ;;
+# The Grep tool's glob, split the way Claude Code's Grep tool splits it before it hands rg the pieces:
+# on whitespace, then each piece on commas unless the piece holds both { and }. GG gets the pieces (the
+# glob itself when it doesn't split). GU=1 when a whitespace piece has unbalanced braces: keel can't
+# tell which globs rg gets then.
+grep_globs() {  # glob → GG, GU
+  local g=$1 w p o c oi=$IFS ws=$' \t\n\r'
+  GG=(); GU=0
+  [ -n "$g" ] || return 0
+  IFS=$ws
+  for w in $g; do
+    o=${w//[!\{]/}; c=${w//[!\}]/}; [ ${#o} -eq ${#c} ] || GU=1
+    case "$w" in
+      *\{*) case "$w" in *\}*) GG+=("$w"); continue ;; esac ;;
     esac
-    i=$((i+1))
+    IFS=,
+    for p in $w; do [ -n "$p" ] && GG+=("$p"); done
+    IFS=$ws
   done
-  if [ $split -eq 1 ]; then [ -n "$cur" ] && GG+=("$cur"); else GG=("$g"); fi
+  IFS=$oi
 }
 grep_glob_hit() {
   local g=$1 pre rest items post cand
@@ -118,8 +119,11 @@ case "$tool" in
   Grep)
     [ -n "$g_path" ] && is_dotenv "$g_path" && deny_dotenv "$g_path"
     grep_globs "$g_glob"
+    [ -n "$g_glob" ] && grep_glob_hit "$g_glob" && deny_glob "$g_glob"   # as given, and each piece
     for x in ${GG[@]+"${GG[@]}"}; do grep_glob_hit "$x" && deny_glob "$g_glob"; done
-    [ "$g_mode" = content ] || exit 0 ;;   # content output gets rg's recursive check, at the end
+    [ "$g_mode" = content ] || exit 0     # content output gets rg's recursive check, at the end
+    [ "$GU" = 1 ] && decide deny "[keel secrets] The Grep glob $g_glob has unbalanced braces, so keel can't tell which files it covers, and content output could print secret values from a dotenv file. Fix the glob, or use output_mode files_with_matches."
+    ;;
   Bash) [ -z "$cmd" ] && exit 0 ;;
   *) exit 0 ;;
 esac

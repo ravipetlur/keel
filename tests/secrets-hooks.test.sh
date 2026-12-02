@@ -696,6 +696,15 @@ check "guard: Grep glob with a brace list stays one glob" ''       "$(guard_grep
 check "guard: Grep content, a glob piece whitelists cfg/**" '"deny"' "$(guard_grepm '' '*.ts cfg/**' content '' "$gd_cfg")"
 check "guard: Grep content, a comma piece whitelists cfg/**" '"deny"' "$(guard_grepm '' '*.ts,cfg/**' content '' "$gd_cfg")"
 check "guard: Grep content, pieces that miss every dotenv pass" ''   "$(guard_grepm '' '*.ts, *.tsx' content '' "$gd_cfg")"
+# Only the pieces are rg globs: the glob as given ( " !*.md") is no whitelist that would skip cfg/prod.env
+check "guard: Grep content, the unsplit glob is not an rg glob [ !*.md]" '"deny"' "$(guard_grepm '' ' !*.md' content '' "$gd_cfg")"
+check "guard: Grep content, exclude pieces only [!*.md !*.txt]" '"deny"' "$(guard_grepm '' '!*.md !*.txt' content '' "$gd_cfg")"
+# A piece that holds both { and } is not split on its commas
+check "guard: Grep content, braces keep their commas [*.{ts,tsx},cfg/**]" '' "$(guard_grepm '' '*.{ts,tsx},cfg/**' content '' "$gd_cfg")"
+# Unbalanced braces in a whitespace piece: keel can't tell which globs rg gets, so content output is denied
+check "guard: Grep content, unbalanced braces [*.{ts, tsx}]" 'unbalanced braces' "$(guard_grepm '' '*.{ts, tsx}' content '' "$gd_cfg")"
+check "guard: Grep content, unbalanced braces [*.{ts]"      '"deny"' "$(guard_grepm src '*.{ts' content '' "$gd_cfg")"
+check "guard: Grep files_with_matches, unbalanced braces pass" ''   "$(guard_grepm '' '*.{ts, tsx}' files_with_matches '' "$gd_cfg")"
 # S40 (item 29): rg --glob-case-insensitive makes every -g/--glob an --iglob, wherever it stands
 check "guard: rg --glob-case-insensitive -g 'CFG/**'"   '"deny"' "$(gcfg "rg --glob-case-insensitive -g 'CFG/**' KEY")"
 check "guard: --glob-case-insensitive after the glob"   '"deny"' "$(gcfg "rg -g 'CFG/**' --glob-case-insensitive KEY")"
