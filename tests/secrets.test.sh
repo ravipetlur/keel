@@ -24,6 +24,10 @@ skip_end() { skipwhy=; }
 skip_if_win() { [ "$win" = 1 ] && skip_begin "$1"; return 0; }
 skip_line() { skipped=$((skipped+1)); printf 'skip %s (%s)\n' "$1" "$skipwhy"; }
 np() { if [ "$win" = 1 ]; then cygpath -m "$1"; else printf '%s' "$1"; fi; }   # compare paths in one form
+# Timing limits guard against slow algorithms, not slow machines: they scale on CI runners and on Git
+# Bash, where every process start is slow. gwait: tenths of a second to wait for a signal test's steps.
+tscale=1; [ -n "${CI:-}" ] && tscale=5; [ "$win" = 1 ] && tscale=10
+gwait=100; [ -n "${CI:-}" ] && gwait=300
 # mkdir + git init through cd, so MSYS never rewrites an odd path argument
 ginit() { mkdir -p "$1" && (cd "$1" && git init -q .); }
 
@@ -389,39 +393,48 @@ for os in macos linux windows; do
   check "$os: run partial overlap masked" '^\[masked:OA\]$' "$out"
   runo OA,OB,OC sh -c 'echo "aa${OA}bb ${OB} ${OC}${OA}${OB}"'
   check "$os: run mixed overlaps and back-to-back" '^aa\[masked:OA\]bb \[masked:OB\] \[masked:OC\]$' "$out"
-  # a child that spawns a grandchild; INT and TERM to the whole process group (own group via set -m)
-  printf 'echo $$ > "$1"\nsleep 30\n' > "$tmp/gc.sh"
+  # a child that spawns a grandchild; INT and TERM to the whole process group (own group via set -m).
+  # The grandchild writes its pid, then becomes the sleep (exec), so nothing new starts after it is ready.
+  printf 'echo $$ > "$1"\nexec sleep 30\n' > "$tmp/gc.sh"
   # grp SIG OUTFILE SCRIPT: run `sh -c SCRIPT` under keel-secret in its own process group, send SIG to
-  # the group once the grandchild is up; result code in $tmp/rrc-$os ("hung" if the group survived).
+  # the group once the grandchild is up, then create the "sent" file ($3 in SCRIPT) so a writer can wait
+  # for the signal instead of a fixed sleep. Result code in $tmp/rrc-$os ("hung" if the group survived).
+  # Waits are generous on CI runners.
   grp() {
-    rm -f "$tmp/ready-$os" "$tmp/rrc-$os"
+    rm -f "$tmp/ready-$os" "$tmp/rrc-$os" "$tmp/sent-$os"; gpid=
+    [ -n "$skipwhy" ] && return 0
     ( set -m
       ( cd "$r" && TMPDIR="$rtd" exec "$ROOT/bin/keel-secret" run --only API_KEY -- \
-          sh -c "$3" _ "$tmp/gc.sh" "$tmp/ready-$os" ) >"$2" 2>&1 &
+          sh -c "$3" _ "$tmp/gc.sh" "$tmp/ready-$os" "$tmp/sent-$os" ) >"$2" 2>&1 &
       rpid=$!
-      for _ in $(seq 100); do [ -s "$tmp/ready-$os" ] && break; sleep 0.1; done
-      kill -$1 -- "-$rpid" 2>/dev/null
-      for _ in $(seq 100); do kill -0 "$rpid" 2>/dev/null || break; sleep 0.1; done
+      for _ in $(seq "$gwait"); do [ -s "$tmp/ready-$os" ] && break; sleep 0.1; done
+      kill -$1 -- "-$rpid" 2>/dev/null; : > "$tmp/sent-$os"
+      for _ in $(seq "$gwait"); do kill -0 "$rpid" 2>/dev/null || break; sleep 0.1; done
       if kill -0 "$rpid" 2>/dev/null; then kill -KILL -- "-$rpid" 2>/dev/null; echo hung > "$tmp/rrc-$os"
       else wait "$rpid" 2>/dev/null; echo $? > "$tmp/rrc-$os"; fi )
     gpid="$(cat "$tmp/ready-$os" 2>/dev/null)"
   }
+  # Git Bash emulates signals and process groups, and INT and TERM to a run hang there in CI. Ctrl-C
+  # during run on Windows is a manual check; a normal run's temp dir is still checked above.
+  skip_if_win "Git Bash: Ctrl-C during run on Windows is a manual check"
   for sig in INT TERM; do
     grp $sig "$tmp/grp.out" 'sh "$1" "$2"; echo after'
     check "$os: run $sig test child started" "^[0-9][0-9]*$" "$gpid"
     [ "$sig" = INT ] && want=130 || want=143
     check_rc "$os: run $sig exit code" "$want" "$(cat "$tmp/rrc-$os" 2>/dev/null)"
-    kill -0 "$gpid" 2>/dev/null; check_rc "$os: run $sig leaves no grandchild" "1" "$?"
+    kill -0 "${gpid:-0}" 2>/dev/null; check_rc "$os: run $sig leaves no grandchild" "1" "$?"
     check "$os: run $sig leaves no temp dir" "" "$(ls "$rtd")"
   done
   # a child that catches INT and exits 0 keeps its own code
   grp INT "$tmp/grp.out" 'trap "exit 0" INT; sh "$1" "$2"; exit 5'
   check_rc "$os: run child catching INT exits 0" "0" "$(cat "$tmp/rrc-$os" 2>/dev/null)"
-  # INT while a background descendant still holds the output: it is drained and masked in full
+  # INT while a background descendant still holds the output: it is drained and masked in full. The
+  # descendant writes only after the signal was sent.
   capin "$V1" ks "$r" set API_KEY --stdin
-  grp INT "$tmp/grp.out" '(sleep 2; echo "late $API_KEY") & sh "$1" "$2"'
+  grp INT "$tmp/grp.out" '(i=0; while [ ! -e "$3" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; echo "late $API_KEY") & sh "$1" "$2"'
   check "$os: run INT drains late output masked" "^late \[masked:API_KEY\]$" "$(cat "$tmp/grp.out")"
   check "$os: run INT drain prints no masking failure" "" "$(grep 'masking failed' "$tmp/grp.out")"
+  skip_end
   # a reader that closes early is not a masking failure, whether SIGPIPE is default or ignored (GitHub
   # Actions and some supervisors start processes with it ignored). The child's own complaint about the
   # closed pipe is its business; keel says nothing and passes the child's status on.
@@ -881,7 +894,7 @@ skip_end
 { printf 'A="abc\n'; i=0; while [ $i -lt 5000 ]; do printf 'line%d\n' "$i"; i=$((i+1)); done; } > "$tmp/long.env"
 SECONDS=0; cap ks "$tmp/proj" import "$tmp/long.env"; el=$SECONDS
 check "import: long unclosed quote warns" "stopped at line 1" "$out"
-[ "$el" -le 5 ]; check_rc "import: long unclosed quote is fast (${el}s)" "0" "$?"
+[ "$el" -le $((5 * tscale)) ]; check_rc "import: long unclosed quote is fast (${el}s)" "0" "$?"
 unset KEEL_SECRET_OS KEEL_FAKE_STORE KEEL_SECRET_POWERSHELL
 
 # round 3: terminal-safe messages, scoped CDPATH, trailing-newline folders, counts
@@ -1079,6 +1092,18 @@ for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "$long" "$fit" "$over" "$fitu
 done
 case "$seen" in *LEAKEDPART*|*RESTOFSECRET*|*SENTINEL*|*deadbeef00112233*|*keel-b64:*) leaked=leak ;; esac
 check "no leak: all captured output" "" "$leaked"
+
+# The secrets hooks' checks have their own suite, which tests/hooks.test.sh runs. The workflow runs
+# that only on macOS and Linux, so on Windows this suite runs them (KEEL_TEST_HOOKS=1: anywhere).
+if [ "$win" = 1 ] || [ -n "${KEEL_TEST_HOOKS:-}" ]; then
+  echo "secrets hooks: tests/secrets-hooks.test.sh"
+  "$BASH" "$ROOT/tests/secrets-hooks.test.sh" | tee "$tmp/secrets-hooks.out"
+  sh_sum=$(tail -n 1 "$tmp/secrets-hooks.out")
+  case "$sh_sum" in
+    *" passed, "*" failed, "*" skipped") set -- $sh_sum; pass=$((pass+$1)); fail=$((fail+$3)); skipped=$((skipped+$5)) ;;
+    *) fail=$((fail+1)); echo "FAIL secrets-hooks.test.sh did not finish" ;;
+  esac
+fi
 
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

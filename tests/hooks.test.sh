@@ -276,7 +276,7 @@ skip_end
 
 # secrets-guard.sh and secrets-paste.sh have their own suite, which tests/secrets.test.sh also runs on
 # Windows. Its results count here.
-"$(dirname "$0")/secrets-hooks.test.sh" | tee "$tmp/secrets-hooks.out"
+"$BASH" "$(dirname "$0")/secrets-hooks.test.sh" | tee "$tmp/secrets-hooks.out"
 sh_sum=$(tail -n 1 "$tmp/secrets-hooks.out")
 case "$sh_sum" in
   *" passed, "*" failed, "*" skipped")
