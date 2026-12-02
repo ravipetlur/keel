@@ -815,5 +815,40 @@ check "guard: rg --iglob '!CFG' KEY"               ''       "$(gcfg "rg --iglob 
 check "guard: rg --hidden -g '!.ENV*' is case-sensitive" '"deny"' "$(guard_bash "rg --hidden -g '!.ENV*' KEY" "$gd_hid")"
 check "guard: grep --exclude=.ENV* is case-sensitive" '"deny"' "$(guard_bash "grep -rn --exclude='.ENV*' KEY ." "$gd_hid")"
 
+# secrets-paste.sh: a key-shaped paste is blocked before it reaches the model. Keys are built at runtime, never committed whole.
+paste() { jq -cn --arg p "$1" '{hook_event_name:"UserPromptSubmit",prompt:$p}' | "$HOOKS/secrets-paste.sh"; }
+rep() { printf "%$2s" '' | tr ' ' "$1"; }
+k_ant="sk-""ant-""api03-$(rep a 30)"
+k_oai="sk-""proj-$(rep b 30)"
+k_gh="gh""p_$(rep c 36)"
+k_ghpat="github""_pat_$(rep d 30)"
+k_aws="AK""IA$(rep E 16)"
+k_slack="xo""xb-1234567890ab"
+k_stripe="sk""_live_$(rep f 20)"
+k_goog="AI""za$(rep g 35)"
+k_pem="-----BEGIN ""RSA PRIVATE KEY-----"
+check "paste: anthropic key"  'an Anthropic API key' "$(paste "here: $k_ant")"
+check "paste: openai key"     'an OpenAI API key'    "$(paste "$k_oai")"
+check "paste: github token"   'a GitHub token'       "$(paste "$k_gh")"
+check "paste: github pat"     'a GitHub token'       "$(paste "$k_ghpat")"
+check "paste: aws key"        'an AWS access key'    "$(paste "$k_aws")"
+check "paste: slack token"    'a Slack token'        "$(paste "$k_slack")"
+check "paste: stripe key"     'a Stripe key'         "$(paste "$k_stripe")"
+check "paste: google key"     'a Google API key'     "$(paste "$k_goog")"
+check "paste: private key"    'a private key'        "$(paste "$k_pem"$'\nMIIB')"
+for k in "$k_ant" "$k_oai" "$k_gh" "$k_aws" "$k_slack" "$k_stripe" "$k_goog" "$k_pem"; do
+  out=$(paste "$k")
+  check "paste: block shape"  '"decision":"block"'  "$out"
+  check "paste: suppresses prompt" 'suppressOriginalPrompt' "$out"
+  check "paste: reason never contains the key" '0' "$(printf '%s' "$out" | grep -c -F -- "$k")"
+done
+check "paste: plain text"       '' "$(paste 'please refactor the parser')"
+check "paste: short sk- word"   '' "$(paste 'sk-learn is great')"
+check "paste: localhost url"    '' "$(paste 'postgres://postgres:postgres@localhost/db')"
+check "paste: public key"       '' "$(paste '-----BEGIN PUBLIC KEY-----')"
+check "paste: allow marker"     '' "$(paste "$k_gh #allow-secret")"
+check "paste: off switch"       '' "$(KEEL_SECRETS=off paste "$k_gh")"
+check "paste: no prompt field"  '' "$(printf '{}' | "$HOOKS/secrets-paste.sh")"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

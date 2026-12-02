@@ -41,6 +41,13 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/secrets-paste.sh\"" }
+        ]
+      }
+    ],
     "SessionStart": [
       {
         "hooks": [
