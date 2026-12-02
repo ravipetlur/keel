@@ -4,6 +4,7 @@
 set -u
 store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
 mkdir -p "$store"
+printf '%s\n' "${LC_ALL-unset}" > "$store/dialog-locale"   # the locale keel ran the dialog in
 cat >/dev/null
 [ "${1:-}" = "-" ] && printf '%s' "${2:-}" > "$store/dialog-text"
 echo "call osascript" >> "$store/dialog-calls"

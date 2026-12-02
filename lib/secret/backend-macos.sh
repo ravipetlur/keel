@@ -7,13 +7,16 @@ if printf 'QQ==' | base64 -d >/dev/null 2>&1; then _M_D=-d; else _M_D=-D; fi
 
 be_label() { echo "macOS Keychain"; }
 
+# The store tool runs in the developer's own locale, as it would from their terminal.
+_sec() { ks_user_locale security "$@"; }
+
 be_ready() {
   command -v security >/dev/null 2>&1 && return 0
   echo "keel-secret: the macOS 'security' tool was not found" >&2
   return 4
 }
 
-be_has() { security find-generic-password -s keel -a "$1" >/dev/null 2>&1; }
+be_has() { _sec find-generic-password -s keel -a "$1" >/dev/null 2>&1; }
 
 # be_put ACCOUNT LABEL; value on stdin.
 be_put() {
@@ -43,17 +46,17 @@ be_put() {
     echo "keel-secret: ${acct#*/} is too long for the macOS Keychain (about $n bytes max for this name, or about $m for non-ASCII; the value was not stored)" >&2
     return 15
   fi
-  err="$(printf '%s\n' "$line" | security -i 2>&1 >/dev/null)"
+  err="$(printf '%s\n' "$line" | _sec -i 2>&1 >/dev/null)"
   case "$err" in *"Operation not permitted"*) return 10 ;; esac
   # Read back and compare: with -U an old value would survive a failed write.
-  back="$(security find-generic-password -s keel -a "$acct" -w 2>/dev/null)" || return 1
+  back="$(_sec find-generic-password -s keel -a "$acct" -w 2>/dev/null)" || return 1
   [ "$back" = "$enc" ] || return 1
   return 0
 }
 
 be_get() {
   local out b
-  out="$(security find-generic-password -s keel -a "$1" -w 2>/dev/null)" || return 1
+  out="$(_sec find-generic-password -s keel -a "$1" -w 2>/dev/null)" || return 1
   case "$out" in
     keel-b64:*)
       b="${out#keel-b64:}"
@@ -65,7 +68,7 @@ be_get() {
 # be_del ACCOUNT: 0 deleted, 1 missing, 2 failed, 10 blocked by the sandbox.
 be_del() {
   local err rc
-  err="$(security delete-generic-password -s keel -a "$1" 2>&1 >/dev/null)"; rc=$?
+  err="$(_sec delete-generic-password -s keel -a "$1" 2>&1 >/dev/null)"; rc=$?
   [ "$rc" -eq 0 ] && return 0
   case "$err" in *"Operation not permitted"*) return 10 ;; esac
   [ "$rc" -eq 44 ] && return 1

@@ -3,6 +3,18 @@
 # Sourced by bin/keel-secret after it sets KS_HOME. Must stay bash 3.2 compatible.
 KS_WARNS=; IMP_WARN=; KS_STORED=   # import's pending output; never inherited from the environment
 
+# keel-secret works on bytes (values, notes, paths), so bash and every tool it runs for that (awk, sed,
+# tr, cut, wc, grep) use the C locale: byte counts, byte ranges, byte-exact masking. Under a UTF-8
+# locale, bash ranges like [ -~] follow collation order and awk rejects invalid multibyte data.
+# The developer's own locale comes back for what keel runs on their behalf: run's command, the store
+# tools and the password dialogs (ks_user_locale).
+if [ -n "${LC_ALL+x}" ]; then KS_LC_ALL=$LC_ALL; KS_LC_ALL_SET=1; else KS_LC_ALL=; KS_LC_ALL_SET=0; fi
+export LC_ALL=C
+
+ks_user_locale() { # CMD [ARGS...]: run an external command in the developer's own locale
+  if [ "$KS_LC_ALL_SET" = 1 ]; then LC_ALL=$KS_LC_ALL "$@"; else ( unset LC_ALL; exec "$@" ); fi
+}
+
 # Lines that belong after a failure message (import only): its warnings, then what was already stored.
 ks_trail() {
   local nl=$'\n' t="$KS_WARNS"

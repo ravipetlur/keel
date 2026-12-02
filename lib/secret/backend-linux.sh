@@ -3,13 +3,16 @@
 
 be_label() { echo "Secret Service"; }
 
+# secret-tool runs in the developer's locale: GLib converts its arguments (the label) from it.
+_st() { ks_user_locale secret-tool "$@"; }
+
 be_ready() {
   local err
   if ! command -v secret-tool >/dev/null 2>&1; then
     echo "keel-secret: secret-tool not found. Install libsecret-tools (e.g. apt install libsecret-tools)" >&2
     return 4
   fi
-  err="$(secret-tool lookup service keel account keel-probe-nonexistent 2>&1 >/dev/null)"
+  err="$(_st lookup service keel account keel-probe-nonexistent 2>&1 >/dev/null)"
   if [ -n "$err" ]; then
     echo "keel-secret: no Secret Service is reachable (is a keyring such as gnome-keyring running and unlocked?)" >&2
     return 4
@@ -17,7 +20,7 @@ be_ready() {
   return 0
 }
 
-be_has() { secret-tool lookup service keel account "$1" >/dev/null 2>&1; }
+be_has() { _st lookup service keel account "$1" >/dev/null 2>&1; }
 
 # _l_utf8: are the bytes on stdin valid UTF-8 (RFC 3629: no overlong forms, no surrogates, nothing
 # past U+10FFFF)? secret-tool stores text, so keel checks before writing.
@@ -57,17 +60,17 @@ be_put() {
     echo "keel-secret: ${acct#*/} is not valid UTF-8 text, which the Secret Service requires (the value was not stored)" >&2
     return 15
   fi
-  printf '%s' "$val" | secret-tool store --label="$2" service keel account "$acct" >/dev/null 2>&1 || { val=; return 1; }
+  printf '%s' "$val" | _st store --label="$2" service keel account "$acct" >/dev/null 2>&1 || { val=; return 1; }
   back="$(be_get "$acct")" || { val=; return 1; }
   if [ "$back" != "$val" ]; then val=; back=; return 1; fi
   val=; back=
   return 0
 }
 
-be_get() { secret-tool lookup service keel account "$1" 2>/dev/null; }
+be_get() { _st lookup service keel account "$1" 2>/dev/null; }
 
 # be_del ACCOUNT: 0 deleted, 1 missing, 2 failed.
 be_del() {
   be_has "$1" || return 1
-  secret-tool clear service keel account "$1" >/dev/null 2>&1 || return 2
+  _st clear service keel account "$1" >/dev/null 2>&1 || return 2
 }

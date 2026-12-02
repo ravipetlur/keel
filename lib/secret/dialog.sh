@@ -26,7 +26,7 @@ _d_macos() { # text
   local errf out rc code
   _d_pre_macos || return 11
   errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX" 2>/dev/null)" || return 11
-  out="$(osascript - "$1" 2>"$errf" <<'APPLESCRIPT'
+  out="$(ks_user_locale osascript - "$1" 2>"$errf" <<'APPLESCRIPT'
 on run argv
   set r to display dialog (item 1 of argv) default answer "" with hidden answer with title "keel" giving up after 300
   if gave up of r then error "gave up" number -1712
@@ -57,7 +57,7 @@ _d_linux() { # text
     # zenity feeds the text to a mnemonic label after unescaping it: double "\" and "_" to show them.
     t="$(printf '%sx' "$t" | sed 's/\\/\\\\/g; s/_/__/g')"; t="${t%$'\n'}"; t="${t%x}"
     errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX" 2>/dev/null)" || return 11
-    out="$(zenity --entry --hide-text --title=keel --text="$t" --timeout=300 2>"$errf")"; rc=$?
+    out="$(ks_user_locale zenity --entry --hide-text --title=keel --text="$t" --timeout=300 2>"$errf")"; rc=$?
     # zenity exits 1 for Cancel and also when GTK can't open the display; only its stderr tells.
     if [ "$rc" -eq 1 ] && grep -q 'cannot open display\|Gtk-WARNING\|Gtk-CRITICAL' "$errf"; then rc=255; fi
     rm -f "$errf"
@@ -72,7 +72,7 @@ _d_linux() { # text
     local to=
     command -v timeout >/dev/null 2>&1 && to="timeout 300"
     errf="$(mktemp "${TMPDIR:-/tmp}/keel-dlg.XXXXXX" 2>/dev/null)" || return 11
-    out="$($to kdialog --password "$t" --title keel 2>"$errf")"; rc=$?
+    out="$(ks_user_locale $to kdialog --password "$t" --title keel 2>"$errf")"; rc=$?
     if [ "$rc" -eq 1 ] && grep -q 'cannot connect to X server\|could not connect to display\|qt.qpa.xcb: could not connect' "$errf"; then rc=255; fi
     rm -f "$errf"
     case "$rc" in

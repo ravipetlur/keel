@@ -5,6 +5,7 @@
 set -u
 store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
 mkdir -p "$store"
+printf '%s\n' "${LC_ALL-unset}" > "$store/dialog-locale"   # the locale keel ran the dialog in
 hide=0
 for a in "$@"; do
   case "$a" in

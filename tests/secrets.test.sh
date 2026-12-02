@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # Tests for bin/keel-secret and lib/secret/*. Usage: tests/secrets.test.sh
 set -uo pipefail
+# Run under a UTF-8 locale by default, as macOS terminals and CI runners do, so byte handling that only
+# works in the C locale fails here first. KEEL_TEST_LOCALE picks another locale (for example C).
+if [ -n "${KEEL_TEST_LOCALE:-}" ]; then _tloc=$KEEL_TEST_LOCALE
+else
+  _tlocs=$(locale -a 2>/dev/null; true)
+  _tloc=$(printf '%s\n' "$_tlocs" | grep -i -x -e 'en_US\.UTF-8' -e 'en_US\.utf8' | head -n 1)
+  [ -n "$_tloc" ] || _tloc=$(printf '%s\n' "$_tlocs" | grep -i -x -e 'C\.UTF-8' -e 'C\.utf8' | head -n 1)
+  case "$_tloc:$(uname -s)" in :MINGW*|:MSYS*) _tloc=en_US.UTF-8 ;; esac   # Cygwin knows every locale name
+fi
+if [ -n "$_tloc" ]; then export LC_ALL="$_tloc" LANG="$_tloc"; echo "locale: $_tloc"
+else echo "locale: no UTF-8 locale found; running in the caller's locale"; fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 pass=0; fail=0; skipped=0
 
@@ -525,6 +536,28 @@ for os in macos linux windows; do
   check_rc "import $os: unverified write exit 1" "1" "$rc"
   check "import $os: unverified write never calls the file deletable" "" "$(printf '%s' "$out" | grep -i -e 'delete' -e '^imported')"
 done
+
+# keel works on bytes in the C locale whatever the caller's locale is, and gives the caller's own
+# locale back to the commands it runs for them: run's command and the store tool.
+if [ -n "$_tloc" ]; then
+  for os in macos linux windows; do
+    export KEEL_SECRET_OS="$os" KEEL_FAKE_STORE="$tmp/store-loc-$os" KEEL_SECRET_POWERSHELL="$ROOT/tests/fakes/powershell.exe"
+    git init -q "$tmp/loc-$os"; p="$tmp/loc-$os"
+    for how in all lang; do
+      if [ "$how" = all ]; then le=(env LC_ALL="$_tloc"); want="$_tloc"; else le=(env -u LC_ALL LANG="$_tloc"); want=unset; fi
+      capin "$V2" "${le[@]}" bash -c 'cd "$1" && "$2" set LOC_K --stdin' _ "$p" "$ROOT/bin/keel-secret"
+      check_rc "locale $os/$how: set exit 0" "0" "$rc"
+      check "locale $os/$how: the store tool runs in the caller's LC_ALL" "^$want$" "$(cat "$KEEL_FAKE_STORE/locale")"
+      check "locale $os/$how: round trip exact" "same" "$(rt "$p" LOC_K "$V2")"
+      cap "${le[@]}" bash -c 'cd "$1" && "$2" run --only LOC_K -- sh -c '"'"'echo "lc=${LC_ALL-unset}"'"'"'' _ "$p" "$ROOT/bin/keel-secret"
+      check "locale $os/$how: run's command gets the caller's LC_ALL" "^lc=$want$" "$out"
+      cap "${le[@]}" bash -c 'cd "$1" && "$2" run --only LOC_K -- sh -c '"'"'printf "%s|%s\n" "$LOC_K" "$LOC_K"'"'"'' _ "$p" "$ROOT/bin/keel-secret"
+      check "locale $os/$how: a multi-byte value is masked byte-exact" '^\[masked:LOC_K\]|\[masked:LOC_K\]$' "$out"
+      check_rc "locale $os/$how: masking exit 0" "0" "$rc"
+    done
+  done
+  unset KEEL_SECRET_OS KEEL_FAKE_STORE le want how
+fi
 unset KEEL_SECRET_POWERSHELL
 
 # windows: size limit and one PowerShell call for get_all
@@ -550,6 +583,8 @@ for os in macos linux windows; do
   out="$(cd "$p" && dks KEEL_FAKE_DIALOG="value:$V1" "$ROOT/bin/keel-secret" set API_KEY --why "Stripe checkout" </dev/null 2>&1)"; rc=$?; seen="$seen$out"
   check_rc "dialog $os: value stored exit" "0" "$rc"
   check "dialog $os: value stored" "stored API_KEY" "$out"
+  lf=dialog-locale; [ "$os" = windows ] && lf=locale   # the Windows dialog runs inside the store helper
+  check "dialog $os: the dialog runs in the caller's locale" "^${LC_ALL-unset}$" "$(cat "$KEEL_FAKE_STORE/$lf")"
   check "dialog $os: round trip exact" "same" "$(rt "$p" API_KEY "$V1")"
   check "dialog $os: manifest gets name" "^API_KEY$" "$(cat "$p/.keel/secrets")"
   dt="$(cat "$KEEL_FAKE_STORE/dialog-text")"
@@ -934,7 +969,7 @@ for os in macos linux windows; do
     esac
   done
   check "doctor $os: no probe left" "" "$probe_left"
-  check "doctor $os: store empty after doctor" "0" "$(ls -A "$KEEL_FAKE_STORE" 2>/dev/null | grep -v '^calls$' | grep -c .)"
+  check "doctor $os: store empty after doctor" "0" "$(ls -A "$KEEL_FAKE_STORE" 2>/dev/null | grep -v -e '^calls$' -e '^locale$' | grep -c .)"
 done
 export KEEL_SECRET_OS=macos KEEL_FAKE_STORE="$tmp/doc-sb"
 out="$(cd "$tmp/doc-p-macos" && env KEEL_FAKE_SANDBOX=1 "$ROOT/bin/keel-secret" doctor 2>&1)"; rc=$?; seen="$seen$out"

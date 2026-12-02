@@ -4,6 +4,7 @@
 set -u
 store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
 mkdir -p "$store"
+printf '%s\n' "${LC_ALL-unset}" > "$store/locale"   # the locale keel ran the store tool in
 echo "call $*" >> "$store/calls"
 [ "${KEEL_FAKE_PS_MODE:-}" = silent ] && exit 0
 if printf 'QQ==' | base64 -d >/dev/null 2>&1; then d=-d; else d=-D; fi

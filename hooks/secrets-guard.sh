@@ -8,6 +8,7 @@
 # Written to avoid forking per word: a long command (a heredoc commit message) stays fast.
 set -uo pipefail
 set -f                       # never glob-expand words from the command
+export LC_ALL=C              # bytes, not characters: ranges, case folding and awk never depend on the locale
 shopt -s nocasematch         # every case/[[ ]] match below ignores case
 
 [ "${KEEL_SECRETS:-}" = "off" ] && exit 0

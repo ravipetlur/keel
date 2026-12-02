@@ -4,6 +4,7 @@
 # #allow-secret anywhere in the message sends it anyway; KEEL_SECRETS=off disables the hook.
 # A regex check, not a security boundary, and it must never block on its own error.
 set -uo pipefail
+export LC_ALL=C   # match bytes: the ranges below must not follow a UTF-8 locale's collation order
 
 [ "${KEEL_SECRETS:-}" = "off" ] && exit 0
 command -v jq >/dev/null 2>&1 || exit 0

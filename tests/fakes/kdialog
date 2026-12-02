@@ -3,6 +3,7 @@
 set -u
 store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
 mkdir -p "$store"
+printf '%s\n' "${LC_ALL-unset}" > "$store/dialog-locale"   # the locale keel ran the dialog in
 [ "${1:-}" = "--password" ] && printf '%s' "${2:-}" > "$store/dialog-text"
 echo "call kdialog" >> "$store/dialog-calls"
 m="${KEEL_FAKE_DIALOG:-cancel}"

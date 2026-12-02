@@ -3,6 +3,17 @@
 # (no fakes, no KEEL_SECRET_OS). Uses a throwaway project id and removes every item it sets.
 # Values are compared inside `sh -c` and never printed. Usage: tests/secrets-backend.test.sh
 set -uo pipefail
+# Run under a UTF-8 locale by default, as macOS terminals and CI runners do, so byte handling that only
+# works in the C locale fails here first. KEEL_TEST_LOCALE picks another locale (for example C).
+if [ -n "${KEEL_TEST_LOCALE:-}" ]; then _tloc=$KEEL_TEST_LOCALE
+else
+  _tlocs=$(locale -a 2>/dev/null; true)
+  _tloc=$(printf '%s\n' "$_tlocs" | grep -i -x -e 'en_US\.UTF-8' -e 'en_US\.utf8' | head -n 1)
+  [ -n "$_tloc" ] || _tloc=$(printf '%s\n' "$_tlocs" | grep -i -x -e 'C\.UTF-8' -e 'C\.utf8' | head -n 1)
+  case "$_tloc:$(uname -s)" in :MINGW*|:MSYS*) _tloc=en_US.UTF-8 ;; esac   # Cygwin knows every locale name
+fi
+if [ -n "$_tloc" ]; then export LC_ALL="$_tloc" LANG="$_tloc"; echo "locale: $_tloc"
+else echo "locale: no UTF-8 locale found; running in the caller's locale"; fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # This test talks to the real OS store: drop every test override and the fakes directory.
 unset KEEL_SECRET_OS KEEL_SECRET_POWERSHELL

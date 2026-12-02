@@ -21,7 +21,7 @@ be_ready() {
 _w_ps() {
   local f="$KS_HOME/lib/secret/store.ps1"
   if command -v cygpath >/dev/null 2>&1; then f="$(cygpath -w "$f")"; fi
-  "$(_w_exe)" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$f" 2>/dev/null
+  ks_user_locale "$(_w_exe)" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$f" 2>/dev/null
 }
 
 _w_enc() { base64 | tr -d '\n'; }
