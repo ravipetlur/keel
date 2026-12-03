@@ -917,17 +917,19 @@ check "paste: real AWS key after the example"  'an AWS access key'  "$(paste_hoo
 # final line, the "#" sentinel, without its CR, because Git Bash's $( ) drops a final CR with the newline.
 # Through either, neither hook may fail open, and a heredoc's terminator must still match.
 realjq=$(command -v jq); crlf_a="$tmp/crlf-jq-a"; crlf_b="$tmp/crlf-jq-b"; mkdir -p "$crlf_a" "$crlf_b"
+# Each fake first drops a CR that ends a line of the real jq's output (jq.exe on Windows writes one), so
+# its own shape is the same everywhere.
 cat > "$crlf_a/jq" <<EOF
 #!/usr/bin/env bash
 # jq as Windows' native jq.exe writes: every line ends in CRLF
 set -o pipefail
-"$realjq" "\$@" | awk '{ printf "%s\r\n", \$0 }'
+"$realjq" "\$@" | awk '{ sub(/\r\$/, ""); printf "%s\r\n", \$0 }'
 EOF
 cat > "$crlf_b/jq" <<EOF
 #!/usr/bin/env bash
 # what a Git Bash \$( ) captures from jq.exe: CRLF on every line but the last, which has no CR
 set -o pipefail
-"$realjq" "\$@" | awk '{ if (NR > 1) printf "%s\r\n", prev; prev = \$0 } END { if (NR) printf "%s\n", prev }'
+"$realjq" "\$@" | awk '{ sub(/\r\$/, ""); if (NR > 1) printf "%s\r\n", prev; prev = \$0 } END { if (NR) printf "%s\n", prev }'
 EOF
 chmod +x "$crlf_a/jq" "$crlf_b/jq"
 check "crlf jq: fake a writes CRLF" '\\r' "$(printf '{"a":"x"}' | "$crlf_a/jq" -r .a | od -c)"
