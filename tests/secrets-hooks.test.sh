@@ -1004,5 +1004,20 @@ EOF
 chmod +x "$gd_up/git"
 check "guard: git's answer .ENV doesn't count for .env" 'read \./\.env, which' "$(PATH="$gd_up:$PATH" guard_bash 'rg --hidden KEY' "$gd_hid")"
 
+
+# Follow-up F9: quoted words keep their spaces now, so a command inside a quoted string is scanned as
+# one (eval, env -S), and the keychain check splits quoted words as it always did
+for c in 'eval "cat .env"' "eval 'cat .env'" 'eval cat .env' 'env -S "cat .env"' 'env --split-string="cat .env"' \
+         "env -S'cat .env'" 'env --split-string "cat .env"' 'env -S "cat" .env'; do
+  check "guard: command inside eval or env -S is read [$c]" '"deny"' "$(guard_bash "$c")"
+done
+for c in 'eval "echo hi"' 'eval "$(ssh-agent -s)"' 'env -S "npm test"' 'env -i PATH=/bin ls'; do
+  check "guard: eval and env -S pass ordinary commands [$c]" '' "$(guard_bash "$c")"
+done
+for c in 'security find-generic-password -s keel -l "keel: API_KEY (proj)" -w' 'security find-generic-password -a "0123456789abcdef/API_KEY" -w' \
+         'security find-generic-password "-s keel" -w'; do
+  check "guard: keychain read with quoted words [$c]" '"deny"' "$(guard_bash "$c")"
+done
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

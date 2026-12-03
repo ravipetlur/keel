@@ -750,6 +750,23 @@ finish() {
   fi
 }
 
+# A command string inside this one (sh -c, eval, env -S) is scanned as a command of its own, with its
+# placeholder bytes turned back into what they stand for. SCAN_DEPTH limits the recursion.
+rescan() {  # command text
+  local sc=$1 amp='&' bt='`' sub_out
+  [ "${SCAN_DEPTH:-0}" -lt 2 ] || return 0
+  sc=${sc//$'\001'/;}; sc=${sc//$'\002'/"$amp"}; sc=${sc//$'\003'/|}; sc=${sc//$'\004'/(}
+  sc=${sc//$'\005'/)}; sc=${sc//$'\006'/<}; sc=${sc//$'\007'/>}; sc=${sc//$'\010'/"$bt"}
+  sc=${sc//$'\016'/$nl}; sc=${sc//"$qs"/ }; sc=${sc//"$qt"/$'\t'}
+  sub_out=$(ask_env=0; SCAN_DEPTH=$((SCAN_DEPTH+1)); scan "$sc"; finish)
+  if [ -n "$sub_out" ]; then
+    case "$sub_out" in
+      *'"permissionDecision":"ask"'*) ask_env=1 ;;
+      *) printf '%s\n' "$sub_out"; exit 0 ;;
+    esac
+  fi
+}
+
 # Scan one command string. SCAN_DEPTH limits bash -c recursion.
 scan() {
   local cmd=$1 segs segarr oldifs seg
@@ -936,7 +953,8 @@ END {
 hx='[0-9a-f]'
 case "$segs" in
   *find-generic-password*|*dump-keychain*|*secret-tool*|*store.ps1*)
-    allw=($segs)
+    sw=${segs//"$qs"/ }; sw=${sw//"$qt"/$'\t'}   # quoted spaces split words here, as they always did
+    allw=($sw)
     fgp=0 dump=0 keel=0 wg=0 dflag=0 st=0 look=0 ps1=0 psh=0
     for a in ${allw[@]+"${allw[@]}"}; do
       a=${a#"$mk"}; a=${a#"$pm"}
@@ -989,7 +1007,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   [ ${#ws[@]} -eq 0 ] && continue
 
   # Find the command word, skipping VAR=x assignments, wrappers and env's own arguments.
-  i=0; n=${#ws[@]}; is_env=0
+  i=0; n=${#ws[@]}; is_env=0; envs=
   while [ $i -lt $n ]; do
     w=${ws[$i]}
     case "$w" in
@@ -1001,6 +1019,15 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       is_env=1; i=$((i+1)); continue
     fi
     if [ $is_env -eq 1 ]; then
+      # env -S STRING (--split-string): STRING holds the command and its first arguments
+      shopt -u nocasematch
+      case "$w" in
+        -S|--split-string) envs=" ${ws[*]:$((i+1))}" ;;
+        -S?*) envs="${w#-S} ${ws[*]:$((i+1))}" ;;
+        --split-string=*) envs="${w#--split-string=} ${ws[*]:$((i+1))}" ;;
+      esac
+      shopt -s nocasematch
+      [ -n "$envs" ] && break
       case "$w" in -*) i=$((i+1)); continue ;; esac
     fi
     case "$wrappers" in
@@ -1012,6 +1039,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
     break
   done
 
+  if [ -n "$envs" ]; then rescan "$envs"; continue; fi
   if [ $i -ge $n ]; then
     # Nothing after env (and its assignments) means it prints the environment.
     [ $is_env -eq 1 ] && envask
@@ -1030,27 +1058,13 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   # sh -c "script": scan the script as a command
   case "$c" in
     sh|bash|zsh|dash|ksh)
-      if [ "${SCAN_DEPTH:-0}" -lt 2 ]; then
-        k=0
-        while [ $k -lt $nargs ]; do
-          case "${args[$k]}" in --*) ;; -*c*) break ;; esac
-          k=$((k+1))
-        done
-        if [ $k -lt $nargs ]; then
-          sc="${args[*]:$((k+1))}"
-          amp='&'; bt='`'
-          sc=${sc//$'\001'/;}; sc=${sc//$'\002'/"$amp"}; sc=${sc//$'\003'/|}; sc=${sc//$'\004'/(}
-          sc=${sc//$'\005'/)}; sc=${sc//$'\006'/<}; sc=${sc//$'\007'/>}; sc=${sc//$'\010'/"$bt"}
-          sc=${sc//$'\016'/$nl}; sc=${sc//"$qs"/ }; sc=${sc//"$qt"/$'\t'}
-          sub_out=$(ask_env=0; SCAN_DEPTH=$((SCAN_DEPTH+1)); scan "$sc"; finish)
-          if [ -n "$sub_out" ]; then
-            case "$sub_out" in
-              *'"permissionDecision":"ask"'*) ask_env=1 ;;
-              *) printf '%s\n' "$sub_out"; exit 0 ;;
-            esac
-          fi
-        fi
-      fi ;;
+      k=0
+      while [ $k -lt $nargs ]; do
+        case "${args[$k]}" in --*) ;; -*c*) break ;; esac
+        k=$((k+1))
+      done
+      [ $k -lt $nargs ] && rescan "${args[*]:$((k+1))}" ;;
+    eval) [ $nargs -gt 0 ] && rescan "${args[*]}" ;;
   esac
 
   # dotenv files read by a reader command
