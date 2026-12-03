@@ -221,6 +221,8 @@ The guard and the paste hook are string matching, like [`careful`](hooks.md#care
 | Blocked more than needed: a folder you name that git ignores | `rg --hidden KEY dist` with `dist/` gitignored is denied even when every dotenv inside is gitignored by a rule of its own |
 | Blocked more than needed: Grep tool globs keel can't split for sure | In `content` mode, a glob with unbalanced braces or a non-ASCII character is denied |
 | Blocked more than needed: a hidden dotenv and the Grep tool | In `content` mode, a hidden, non-ignored `.env` counts as searched |
+| Blocked more than needed: Windows, a symlinked folder followed by `..` | A search through it may be denied: `rg KEY link/../sib` when `sib`'s dotenv is gitignored |
+| Either way: a repository's own git config | Its `core.excludesFile` or `core.worktree` can change what git, and so the guard, treats as ignored |
 
 A recursive search that would read a dotenv file is denied unless an exclude covers it. The deny message shows how: `--exclude='.env*' --exclude='*.env'`, or for rg `-g '!.env*' -g '!*.env'`.
 

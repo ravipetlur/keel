@@ -18,6 +18,15 @@ command -v jq >/dev/null 2>&1 || { cat >/dev/null 2>&1; exit 0; }
 # git for the guard: the hook may ask a repository it doesn't trust (a sibling repo, a submodule, a
 # clone), so its config never gets to run code here: no fsmonitor, and no hooks.
 g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+# git for ignore checks: rg finds each repository by its .git, whatever GIT_DIR and the like say, so
+# git is asked without them (no cost when none is set).
+gi() {
+  if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_COMMON_DIR:-}${GIT_INDEX_FILE:-}" ]; then
+    ( unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE; g "$@" )
+  else
+    g "$@"
+  fi
+}
 
 decide() {
   jq -cn --arg d "$1" --arg r "$2" \
@@ -48,6 +57,17 @@ cmd=${cmd%"$nl#"}            # drop the sentinel line (command-less payloads wou
 [ -n "$cwd" ] || cwd=$PWD
 case "${OSTYPE:-}" in msys*|cygwin*) cwd=${cwd//\\//}; g_path=${g_path//\\//} ;; esac   # Git Bash: C:\x\y is C:/x/y
 pwdf=-P; case "${OSTYPE:-}" in msys*) pwdf=-W ;; esac   # a physical path; Git Bash's in C:/ form, for git.exe
+psep=:; case "${OSTYPE:-}" in msys*) psep=';' ;; esac   # git.exe splits path lists on ;
+# GIT_CEILING_DIRECTORIES for asking the repository whose top is $1, in CEIL: that top's parent, after the
+# developer's own entries, so git can't climb above the top. A stray or invalid .git there (an empty .git
+# folder, which git skips) would otherwise let a parent repository's rules answer.
+ceil_of() {  # top → CEIL
+  local p
+  case "$1" in /|?:|?:/) CEIL=${GIT_CEILING_DIRECTORIES:-}; return 0 ;; esac
+  p=${1%/*}
+  case "$p" in '') p=/ ;; ?:) p=$p/ ;; esac
+  CEIL="${GIT_CEILING_DIRECTORIES:+$GIT_CEILING_DIRECTORIES$psep}$p"
+}
 
 # dotenv basename: .env, .env.*, *.env, .envrc, .envrc.*; templates (.example .sample .template .dist .defaults) are fine
 is_dotenv() {
@@ -507,21 +527,13 @@ sub_root() {  # root → rr
 # Physical: symlinks and .. resolved by the system (cd -P), as it opens the files, so link/../sib is the
 # sib beside the link's target. Git Bash prints it in C:/ form. A folder that can't be entered gets no
 # top, so its paths count as not ignored (fail closed). The top is the nearest folder at or above with a
-# .git entry, the way git and rg find it; at the root the entry is /.git (on MSYS, //.git would be a UNC
-# path). Git itself is asked when GIT_DIR, GIT_WORK_TREE or GIT_CEILING_DIRECTORIES changes how it finds
-# one, and then it gives RELD too (--show-prefix), whatever form its top is in.
+# .git entry, the way rg finds it, whatever GIT_DIR, GIT_WORK_TREE or GIT_CEILING_DIRECTORIES say (rg
+# reads none of them); at the root the entry is /.git (on MSYS, //.git would be a UNC path).
 repo_top() {  # folder → TOP, PHYS, RELD
-  local x up out
+  local x up
   RELD=
   PHYS=$(CDPATH= cd -P -- "$1" 2>/dev/null && { pwd $pwdf 2>/dev/null || pwd -P; }) || PHYS=
   [ -n "$PHYS" ] || { TOP=; return 0; }
-  if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_CEILING_DIRECTORIES:-}" ]; then
-    out=$(g -C "$PHYS" rev-parse --show-toplevel --show-prefix 2>/dev/null) || { TOP=; return 0; }
-    out=${out//$'\r'/}
-    TOP=${out%%"$nl"*}
-    case "$out" in *"$nl"*) RELD=${out#*"$nl"} ;; esac
-    return 0
-  fi
   x=$PHYS
   while :; do
     if case "$x" in */) [ -e "${x}.git" ] ;; *) [ -e "$x/.git" ] ;; esac; then
@@ -539,29 +551,25 @@ repo_top() {  # folder → TOP, PHYS, RELD
 }
 # Which of these paths does git ignore? Paths come one per line as find printed them (from cwd, or
 # absolute); a folder ends in "/". IGN gets the ignored ones, as given. Paths go to git NUL-separated
-# (-z), so git never quotes a name (non-ASCII ones included). One call asks cwd's repository, with the
-# paths relative to cwd, unless a path is absolute or holds a .. part (git folds those by name, and past
-# a symlink that is another folder). When that call can't answer for every path (one outside cwd's
-# repository: a sibling repo, a submodule, a repo inside a folder that isn't one), each path is asked of
-# its own repository instead, one call per repository, and a path in none is not ignored. Each
-# repository gets its paths relative to its top: an absolute path's form (C:/, /c/, a short 8.3 name)
-# would have to match git's own, and on Windows it didn't. Its answers stay its own: another
-# repository's .env is the same relative path.
+# (-z), so git never quotes a name (non-ASCII ones included). Each path's own repository answers for it:
+# the nearest folder with a .git, as rg finds it, so a nested clone (not only a submodule) answers for
+# its own files. When every path's repository is cwd's, one call asks it, with the paths relative to
+# cwd, unless a path is absolute or holds a .. part (git folds those by name, and past a symlink that is
+# another folder). Otherwise, or when that call can't answer for every path, each repository is asked
+# for its own paths, one call per repository, and a path in none is not ignored. Each repository gets
+# its paths relative to its top: an absolute path's form (C:/, /c/, a short 8.3 name) would have to
+# match git's own, and on Windows it didn't. Its answers stay its own: another repository's .env is the
+# same relative path.
 ignored_of() {  # paths → IGN; called with nocasematch off, so names compare byte for byte
-  local list=$1 out rc p a d b top rd e oi=$IFS tab=$'\t' dcache=$'\n' k j n x tdir
+  local list=$1 out rc p a d b top rd e oi=$IFS tab=$'\t' dcache=$'\n' k j n x tdir ctop one=1
   local -a gtop=() grel=() gorig=() gset=()
   IGN=
   while [ "${list%"$nl"}" != "$list" ]; do list=${list%"$nl"}; done   # no empty path for git
   [ -n "$list" ] || return 0
-  # Each printf feeding git drops its own stderr: git stops reading when it fails (a path outside the
-  # repository), and where SIGPIPE is ignored the writer would report the broken pipe. When cwd is in
-  # no repository, git isn't asked at all.
   IFS=$nl
-  case "$nl$list" in *"$nl../"*|*/../*|*"$nl/"*|*"$nl"?:/*) TOP= ;; *) repo_top "$cwd" ;; esac
-  if [ -n "$TOP" ]; then
-    out=$(printf '%s\0' $list 2>/dev/null | g -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
-    if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then IGN=$out; IFS=$oi; return 0; fi
-  fi
+  case "$nl$list" in *"$nl../"*|*/../*|*"$nl/"*|*"$nl"?:/*) one=0 ;; esac
+  repo_top "$cwd"; ctop=$TOP
+  [ -n "$ctop" ] || one=0
   for p in $list; do
     [ -n "$p" ] || continue
     case "$p" in /*|?:/*) a=$p ;; *) a=$cwd/$p ;; esac
@@ -571,23 +579,33 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
       *"$nl$d$tab"*) e=${dcache#*"$nl$d$tab"}; e=${e%%"$nl"*}; top=${e%%"$tab"*}; rd=${e#*"$tab"} ;;
       *) repo_top "$d"; top=$TOP; rd=$RELD; dcache="$dcache$d$tab$top$tab$rd$nl" ;;
     esac
+    [ "$top" = "$ctop" ] || one=0
     [ -n "$top" ] || continue
     j=0; n=${#gtop[@]}
     while [ $j -lt $n ] && [ "${gtop[$j]}" != "$top" ]; do j=$((j+1)); done
     [ $j -lt $n ] || { gtop[$j]=$top; grel[$j]=; gorig[$j]=; }
     grel[$j]="${grel[$j]}$rd$b$nl"; gorig[$j]="${gorig[$j]}$p$nl"
   done
+  # Each printf feeding git drops its own stderr: git stops reading when it fails (a path outside the
+  # repository), and where SIGPIPE is ignored the writer would report the broken pipe. Every call has
+  # GIT_CEILING_DIRECTORIES at the parent of the top it asks (ceil_of).
+  if [ $one -eq 1 ]; then
+    ceil_of "$ctop"
+    out=$(printf '%s\0' $list 2>/dev/null | GIT_CEILING_DIRECTORIES=$CEIL gi -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
+    if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then IGN=$out; IFS=$oi; return 0; fi
+  fi
   [ ${#gtop[@]} -gt 0 ] || { IFS=$oi; return 0; }
   # The repositories are asked at the same time, 16 at most, each into a file of its own; without a
   # temp folder, one at a time. gset holds each repository's answers.
   tdir=$(mktemp -d "${TMPDIR:-/tmp}/keel-ign.XXXXXX" 2>/dev/null) || tdir=
   j=0
   while [ $j -lt ${#gtop[@]} ]; do
+    ceil_of "${gtop[$j]}"
     if [ -n "$tdir" ]; then
-      { printf '%s\0' ${grel[$j]} 2>/dev/null | g -C "${gtop[$j]}" check-ignore -z --stdin >"$tdir/$j" 2>/dev/null; } &
+      { printf '%s\0' ${grel[$j]} 2>/dev/null | GIT_CEILING_DIRECTORIES=$CEIL gi -C "${gtop[$j]}" check-ignore -z --stdin >"$tdir/$j" 2>/dev/null; } &
       [ $(( (j + 1) % 16 )) -eq 0 ] && wait
     else
-      gset[$j]="$nl$(printf '%s\0' ${grel[$j]} 2>/dev/null | g -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')$nl"
+      gset[$j]="$nl$(printf '%s\0' ${grel[$j]} 2>/dev/null | GIT_CEILING_DIRECTORIES=$CEIL gi -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')$nl"
     fi
     j=$((j+1))
   done
@@ -613,11 +631,15 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
   IFS=$oi
 }
 # A root rg is given is never ignored itself; is this one ignored where it lives? Asked of the
-# repository that holds it, so a root in a sibling repo or a submodule gets the right answer.
+# repository that holds it (found as repo_top finds it, with git kept below that top), so a root in a
+# sibling repo or a submodule gets the right answer, and a root in no repository is not ignored.
 ignored_root() {  # root → 0 when git ignores it
   local a
   case "$1" in /*|?:/*) a=$1 ;; *) a=$cwd/$1 ;; esac
-  g -C "${a%/*}" check-ignore -q -- "${a##*/}" 2>/dev/null
+  repo_top "${a%/*}"
+  [ -n "$TOP" ] || return 1
+  ceil_of "$TOP"
+  GIT_CEILING_DIRECTORIES=$CEIL gi -C "${a%/*}" check-ignore -q -- "${a##*/}" 2>/dev/null
 }
 # A recursive search reads each dotenv file below its roots unless the includes or excludes leave it out.
 # rg also skips hidden files (unless --hidden, -. or -uu) and ignored ones (unless -u, --unrestricted or

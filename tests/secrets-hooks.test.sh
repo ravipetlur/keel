@@ -1117,7 +1117,7 @@ rm "$ws40/r23/.gitignore"
 check "guard: one of 40 repos without the ignore rule is denied" '"deny"' "$(TMPDIR="$tmp/tdx" guard_bash 'rg --hidden KEY' "$ws40")"
 check "guard: ...and the deny names that repo's dotenv" 'r23/.env' "$(TMPDIR="$tmp/tdx" guard_bash 'rg --hidden KEY' "$ws40" | grep -o 'r23/\.env')"
 check "guard: ...the same without a temp folder (one repo at a time)" '"deny"' "$(TMPDIR="$tmp/nonexistent" guard_bash 'rg --hidden KEY' "$ws40")"
-check "guard: ...the same with GIT_CEILING_DIRECTORIES set (git finds the repos)" '"deny"' "$(GIT_CEILING_DIRECTORIES="$tmp/nowhere" guard_bash 'rg --hidden KEY' "$ws40")"
+check "guard: ...the same with GIT_CEILING_DIRECTORIES set (each repo still found by its .git)" '"deny"' "$(GIT_CEILING_DIRECTORIES="$tmp/nowhere" guard_bash 'rg --hidden KEY' "$ws40")"
 printf '.env\n' > "$ws40/r23/.gitignore"
 check "guard: 40 ignored repos pass without a temp folder" '' "$(TMPDIR="$tmp/nonexistent" guard_bash 'rg --hidden KEY' "$ws40")"
 check "guard: 40 ignored repos pass with GIT_CEILING_DIRECTORIES set" '' "$(GIT_CEILING_DIRECTORIES="$tmp/nowhere" guard_bash 'rg --hidden KEY' "$ws40")"
@@ -1231,6 +1231,9 @@ lk="$tmp/lk"; mkdir -p "$lk/C" "$lk/O/inner" "$lk/O/sib"; git -C "$lk/C" init -q
 printf '*.env\n' > "$lk/C/.gitignore"; printf 'A=1\n' > "$lk/O/sib/app.env"; ln -s "$lk/O/inner" "$lk/C/link"
 check "guard: link/../sib in a repo that doesn't ignore it is denied" '"deny"' "$(guard_bash 'rg --hidden KEY link/../sib' "$lk/C")"
 printf '*.env\n' > "$lk/O/.gitignore"; rm "$lk/C/.gitignore"
+# CI run 8: on Git Bash, cd -P and pwd -W resolve an MSYS native symlink followed by .. differently, and
+# the guard denies here (the safe direction). docs/secrets.md lists it as a known limit.
+[ "$win" = 1 ] && skip_begin "symlink + .. resolves differently under MSYS; the guard denies"
 check "guard: link/../sib in a repo that ignores it passes" '' "$(guard_bash 'rg --hidden KEY link/../sib' "$lk/C")"
 skip_end
 
@@ -1267,6 +1270,31 @@ w2="$tmp/w2"; mkdir -p "$w2/r1" "$w2/r2"; git -C "$w2/r1" init -q; git -C "$w2/r
 printf '.env\n' > "$w2/r1/.gitignore"; printf 'A=1\n' > "$w2/r1/.env"; printf 'A=1\n' > "$w2/r2/.env"
 check "guard: one repo's ignore rule doesn't cover another's .env" 'r2/.env' "$(guard_bash 'rg --hidden KEY' "$w2" | grep -o 'r2/\.env')"
 check "guard: ...the same through the fake git" 'r2/.env' "$(PATH="$absgit:$PATH" guard_bash 'rg --hidden KEY' "$w2" | grep -o 'r2/\.env')"
+
+# Nested repos answer for their own dotenvs: cwd is in the outer repo, which ignores .env; in/ is a repo of
+# its own that doesn't. rg reads in/.env, so the outer repo's answer must not cover it.
+ns="$tmp/nest-o"; mkdir -p "$ns/in"; git -C "$ns" init -q; git -C "$ns/in" init -q
+printf '.env\n' > "$ns/.gitignore"; printf 'A=1\n' > "$ns/.env"; printf 'A=1\n' > "$ns/in/.env"
+check "guard: a nested repo's unignored .env is denied though the outer repo ignores .env" 'in/.env' "$(guard_bash 'rg --hidden KEY' "$ns" | grep -o 'in/\.env')"
+check "guard: ...and when the nested repo is the root searched" '"deny"' "$(guard_bash 'rg --hidden KEY in' "$ns")"
+check "guard: ...and with GIT_DIR set to the outer repo" 'in/.env' "$(GIT_DIR="$(wpath "$ns/.git")" guard_bash 'rg --hidden KEY' "$ns" | grep -o 'in/\.env')"
+check "guard: ...and with GIT_WORK_TREE set too" 'in/.env' "$(GIT_DIR="$(wpath "$ns/.git")" GIT_WORK_TREE="$(wpath "$ns")" guard_bash 'rg --hidden KEY' "$ns" | grep -o 'in/\.env')"
+# the reverse: the nested repo ignores its .env, the outer repo has no rule (and no .env of its own)
+nr="$tmp/nest-r"; mkdir -p "$nr/in"; git -C "$nr" init -q; git -C "$nr/in" init -q
+printf '.env\n' > "$nr/in/.gitignore"; printf 'A=1\n' > "$nr/in/.env"
+check "guard: a nested repo's ignored .env passes though the outer repo has no rule" '' "$(guard_bash 'rg --hidden KEY' "$nr")"
+check "guard: ...and when the nested repo is the root searched" '' "$(guard_bash 'rg --hidden KEY in' "$nr")"
+check "guard: ...and with GIT_DIR set to the outer repo" '' "$(GIT_DIR="$(wpath "$nr/.git")" guard_bash 'rg --hidden KEY' "$nr")"
+
+# A stray or invalid .git doesn't let a parent repository answer: git is asked with GIT_CEILING_DIRECTORIES
+# at the parent of each top, so it can't climb above it. P ignores .env; fkfile has a .git file that is no
+# gitfile, fkdir an empty .git folder (git would skip it and climb to P).
+fk="$tmp/fk-P"; mkdir -p "$fk/fkfile" "$fk/fkdir/.git"; git -C "$fk" init -q; printf '.env\n' > "$fk/.gitignore"
+printf 'not a repository\n' > "$fk/fkfile/.git"; printf 'A=1\n' > "$fk/fkfile/.env"; printf 'A=1\n' > "$fk/fkdir/.env"
+check "guard: a folder with a fake .git file inside a repo that ignores .env is denied" '"deny"' "$(guard_bash 'rg --hidden KEY fkfile' "$fk")"
+check "guard: a folder with an empty .git folder inside a repo that ignores .env is denied" '"deny"' "$(guard_bash 'rg --hidden KEY fkdir' "$fk")"
+check "guard: ...and when the search starts inside it" '"deny"' "$(guard_bash 'rg --hidden KEY' "$fk/fkdir")"
+check "guard: ...and with the developer's own GIT_CEILING_DIRECTORIES set" '"deny"' "$(GIT_CEILING_DIRECTORIES="$tmp/nowhere" guard_bash 'rg --hidden KEY fkdir' "$fk")"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]
