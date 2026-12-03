@@ -1190,5 +1190,30 @@ for c in 'timeout -- 10 npm test' 'chrt -f 10 make' 'sudo --us root ls' 'nice --
   check "guard: $c passes" '' "$(guard_bash "$c")"
 done
 
+# Closing commit: a deny names the shallowest dotenv it reads, then the first by name, whatever order
+# find walks the folders in
+gd_sh="$tmp/guard-shallow"; mkdir -p "$gd_sh/b" "$gd_sh/a/deep" "$gd_sh/zz"
+for f in .env b/.env a/deep/.env zz/.env; do printf 'A=1\n' > "$gd_sh/$f"; done
+check "guard: grep -rn names the shallowest dotenv" "read ./.env," "$(guard_bash 'grep -rn KEY .' "$gd_sh" | grep -o 'read [^ ]*')"
+rm "$gd_sh/.env"
+check "guard: at one depth, the first by name" "read ./b/.env," "$(guard_bash 'grep -rn KEY .' "$gd_sh" | grep -o 'read [^ ]*')"
+check "guard: a deeper one only when nothing is shallower" "read a/deep/.env," "$(guard_bash 'grep -rn KEY a' "$gd_sh" | grep -o 'read [^ ]*')"
+
+# Closing commit: with SIGPIPE ignored (as on CI runners), a writer that feeds git never prints "Broken
+# pipe" when git stops reading early: a big list of paths outside cwd's repository, or cwd in no repository
+[ "$win" = 1 ] && skip_begin "Git Bash: paths past the 260-character limit"
+gp_out=; : > "$tmp/gp.err"
+if [ "$win" = 0 ]; then
+  gp_in="$tmp/gp-in"; mkdir -p "$gp_in"; git -C "$gp_in" init -q
+  l200=$(head -c 200 /dev/zero | tr '\0' d); l240=$(head -c 240 /dev/zero | tr '\0' k)
+  gp_sib="$tmp/$l200/gp-sib"; mkdir -p "$gp_sib"; git -C "$gp_sib" init -q; printf '*.env\n' > "$gp_sib/.gitignore"
+  i=1; while [ $i -le 300 ]; do : > "$gp_sib/$l240$i.env"; i=$((i+1)); done      # about 150 KB of paths for git
+  gp_out=$( (trap '' PIPE; guard_bash "rg --hidden KEY $gp_sib" "$gp_in" 2>"$tmp/gp.err") )
+fi
+check "guard: SIGPIPE ignored, 300 long paths outside cwd's repo: no stderr" '' "$(cat "$tmp/gp.err")"
+check "guard: ...and the ignored dotenvs pass" '' "$gp_out"
+skip_end
+check "guard: SIGPIPE ignored, 40 repos in no repository: no stderr" '' "$( (trap '' PIPE; guard_bash 'rg --hidden KEY' "$ws40" 2>&1 >/dev/null) )"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

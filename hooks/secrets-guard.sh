@@ -527,9 +527,15 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
   IGN=
   while [ "${list%"$nl"}" != "$list" ]; do list=${list%"$nl"}; done   # no empty path for git
   [ -n "$list" ] || return 0
-  out=$(printf '%s\n' "$list" | tr '\n' '\0' | g -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
-  if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then IGN=$out; return 0; fi
+  # Each printf feeding git drops its own stderr: git stops reading when it fails (a path outside the
+  # repository), and where SIGPIPE is ignored the writer would report the broken pipe. When cwd is in
+  # no repository, git isn't asked at all.
   IFS=$nl
+  repo_top "$cwd"
+  if [ -n "$TOP" ]; then
+    out=$(printf '%s\0' $list 2>/dev/null | g -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
+    if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then IGN=$out; IFS=$oi; return 0; fi
+  fi
   for p in $list; do
     [ -n "$p" ] || continue
     case "$p" in /*|?:/*) a=$p ;; *) a=$cwd/$p ;; esac
@@ -552,10 +558,10 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
   j=0
   while [ $j -lt ${#gtop[@]} ]; do
     if [ -n "$tdir" ]; then
-      { printf '%s\0' ${gabs[$j]} | g -C "${gtop[$j]}" check-ignore -z --stdin >"$tdir/$j" 2>/dev/null; } &
+      { printf '%s\0' ${gabs[$j]} 2>/dev/null | g -C "${gtop[$j]}" check-ignore -z --stdin >"$tdir/$j" 2>/dev/null; } &
       [ $(( (j + 1) % 16 )) -eq 0 ] && wait
     else
-      iset="$iset$(printf '%s\0' ${gabs[$j]} | g -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')$nl"
+      iset="$iset$(printf '%s\0' ${gabs[$j]} 2>/dev/null | g -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')$nl"
     fi
     j=$((j+1))
   done
@@ -592,7 +598,7 @@ ignored_root() {  # root → 0 when git ignores it
 # never ignored itself, so a root that git ignores turns ignores off below it.
 # One bounded find: depth 4, node_modules .git vendor .venv pruned below the roots, never a root itself.
 search_dotenv() {  # tool, deref, search paths...
-  local t=$1 deref=$2 p f r b x covered oi=$IFS found keep=1 ignoff=1 ign iroots k n fo=-H tg_in tg_out t_open hidok=1 fr
+  local t=$1 deref=$2 p f r b x covered oi=$IFS found ignoff=1 ign iroots k n fo=-H tg_in tg_out t_open hidok=1 fr
   local roots=() cands=() croot=() cforce=() canc=() hidp=() rgx=() rga=() rgd=() rgn=() rgc=() rgwl=0 anc aign
   shift 2
   [ $# -eq 0 ] && set -- .
@@ -626,14 +632,14 @@ search_dotenv() {  # tool, deref, search paths...
     fi
     [ $ucount -ge 1 ] || [ $noign -eq 1 ] || ignoff=0
   fi
-  # Stop at the first hit only when every dotenv found is read for sure.
-  { [ ${#incl[@]} -gt 0 ] || [ ${#excl[@]} -gt 0 ] || [ ${#excld[@]} -gt 0 ] || [ $ignoff -eq 0 ] ||
-    [ ${#tnames[@]} -gt 0 ] || [ ${#tnots[@]} -gt 0 ]; } && keep=100000
   [ $deref -eq 1 ] && fo=-L
+  # Every dotenv found, shallowest first and then by name (find's own order differs between systems), so
+  # a deny names the shallowest one it reads. awk reads all of find's output: no reader closes early.
   found=$( cd -- "$cwd" 2>/dev/null && find $fo "${roots[@]}" -mindepth 1 -maxdepth 4 \
     \( \( -type d \( -name node_modules -o -name .git -o -name vendor -o -name .venv \) \) ${hidp[@]+"${hidp[@]}"} \) -prune -o \
     \( -type f \( -iname .env -o -iname '.env.*' -o -iname '*.env' -o -iname .envrc -o -iname '.envrc.*' \) \
-       ! -iname '*.example' ! -iname '*.sample' ! -iname '*.template' ! -iname '*.dist' ! -iname '*.defaults' -print \) 2>/dev/null | head -$keep )
+       ! -iname '*.example' ! -iname '*.sample' ! -iname '*.template' ! -iname '*.dist' ! -iname '*.defaults' -print \) 2>/dev/null |
+    awk -F/ 'NR <= 100000 { printf "%04d %s\n", NF, $0 }' | sort )
   [ -z "$found" ] && return 0
   shopt -u nocasematch
   # rg types apply only to files no glob decides. Several -t types are a union.
@@ -641,6 +647,7 @@ search_dotenv() {  # tool, deref, search paths...
   if [ "$t" = rg ] && { [ ${#tnames[@]} -gt 0 ] || [ ${#tnots[@]} -gt 0 ]; }; then rg_types; fi
   IFS=$nl
   for f in $found; do
+    f=${f#* }
     b=${f##*/}; covered=0; RB=0; RANC=; fr=
     if [ "$t" = rg ]; then
       for r in "${roots[@]}"; do case "$f" in "$r"/*) fr=$r; break ;; esac; done
