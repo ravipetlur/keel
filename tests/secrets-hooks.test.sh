@@ -1170,5 +1170,22 @@ for c in 'sudo -u root ls' 'timeout 10 npm test' 'sudo -u root cat notes.txt' 't
   check "guard: $c passes" '' "$(guard_bash "$c")"
 done
 
+# Follow-up 2, wrapper review: the positional comes after -- too; long options match by unambiguous prefix
+# (an exact name wins); timeout's DURATION and chrt's priority are skipped only when they look like one
+for c in 'timeout -- 10 cat .env' 'chrt -- 10 cat .env' 'timeout -k 1 -- 10s cat .env' \
+         'sudo --us root cat .env' 'sudo --use=root cat .env' 'sudo --gr wheel cat .env' 'sudo --login cat .env' \
+         'sudo --login-c staff cat .env' 'nice --adj 5 cat .env' 'nice --a 5 cat .env' \
+         'timeout --sig KILL 10 cat .env' 'timeout --k 5 10 cat .env' 'timeout --pre 10 cat .env' \
+         'ionice --classd 4 cat .env' 'stdbuf --out L cat .env' 'stdbuf --i 0 cat .env' \
+         'chrt --sched-r 100 -d 0 cat .env' 'chrt --fi 10 cat .env' \
+         'chrt cat .env' 'chrt -f cat .env' 'timeout cat .env' 'timeout -s KILL cat .env' 'timeout -- cat .env' \
+         'timeout 1.5m cat .env' 'timeout .5 cat .env' 'timeout 2d cat .env' \
+         'nice --10 cat .env' 'nice -+5 cat .env'; do
+  check "guard: $c denied" '"deny"' "$(guard_bash "$c")"
+done
+for c in 'timeout -- 10 npm test' 'chrt -f 10 make' 'sudo --us root ls' 'nice --adj 5 make' 'timeout 1.5m npm test'; do
+  check "guard: $c passes" '' "$(guard_bash "$c")"
+done
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

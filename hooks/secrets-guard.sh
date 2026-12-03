@@ -170,22 +170,38 @@ unph() {
   REPLY=${1//"$qs"/ }; REPLY=${REPLY//"$qt"/$'\t'}; REPLY=${REPLY//"$ob"/$lb}; REPLY=${REPLY//"$cb"/$rb}; REPLY=${REPLY//"$cm"/,}
 }
 
+# Does a wrapper's long option (a word with no =) take the next word as its operand? As getopt_long
+# reads it: an exact name wins, otherwise a prefix of exactly one known name stands for that name.
+# An unknown or ambiguous one takes nothing.
+long_takes() {  # word, names that take an operand, names that don't
+  local x m= c=0
+  case "$2" in *" $1 "*) return 0 ;; esac
+  case "$3" in *" $1 "*) return 1 ;; esac
+  for x in $2; do case "$x" in "$1"*) c=$((c+1)); m=o ;; esac; done
+  for x in $3; do case "$x" in "$1"*) c=$((c+1)); m=n ;; esac; done
+  [ $c -eq 1 ] && [ "$m" = o ]
+}
 # Move i (in ws, of n words) from a wrapper to the word after its own options. Options that take an
-# operand (letters in sh, long names in lo) skip it too: in the same word (-uroot, --user=root) or the
-# next (-u root, --user root). In a cluster (-Eu root) the first such letter takes the rest of the word,
-# or the next word. timeout's DURATION and chrt's priority come before the command (pos). Letters are
-# compared case-sensitively: sudo's -u takes an operand, its -U is another option that does too, -H none.
+# operand (letters in sh, long names in lo; ln lists the long names that don't) skip it too: in the same
+# word (-uroot, --user=root) or the next (-u root, --user root, --us root). In a cluster (-Eu root) the
+# first such letter takes the rest of the word, or the next word. After the options, and after --,
+# timeout's DURATION and chrt's priority are skipped when they look like one (pos): a number for chrt,
+# a number with an optional s, m, h or d for timeout. nice's legacy -10, --10 and -+10 are clusters
+# with no operand letter. Letters are compared case-sensitively: sudo's -u and -U take an operand, -H
+# doesn't.
 wrap_opts() {  # wrapper
-  local w sh lo pos=0 ch rest
+  local w sh lo ln pos= ch rest d
   case "$1" in
     sudo)    sh=aCcDghpRrTtUu
-             lo=' --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ' ;;
-    nice)    sh=n; lo=' --adjustment ' ;;
-    timeout) sh=sk; lo=' --signal --kill-after '; pos=1 ;;
-    ionice)  sh=cnpPu; lo=' --class --classdata --pid --pgid --uid ' ;;
-    stdbuf)  sh=ioe; lo=' --input --output --error ' ;;
-    chrt)    sh=TPD; lo=' --sched-runtime --sched-period --sched-deadline '; pos=1 ;;
-    *)       sh=; lo=' ' ;;
+             lo=' --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user '
+             ln=' --askpass --background --bell --preserve-env --edit --set-home --help --login --remove-timestamp --reset-timestamp --list --non-interactive --no-update --preserve-groups --stdin --shell --version --validate ' ;;
+    nice)    sh=n; lo=' --adjustment '; ln=' --help --version ' ;;
+    timeout) sh=sk; lo=' --signal --kill-after '; ln=' --foreground --preserve-status --verbose --help --version '; pos=dur ;;
+    ionice)  sh=cnpPu; lo=' --class --classdata --pid --pgid --uid '; ln=' --ignore --help --version ' ;;
+    stdbuf)  sh=ioe; lo=' --input --output --error '; ln=' --help --version ' ;;
+    chrt)    sh=TPD; lo=' --sched-runtime --sched-period --sched-deadline '
+             ln=' --all-tasks --batch --deadline --fifo --idle --max --other --pid --reset-on-fork --rr --verbose --help --version '; pos=num ;;
+    *)       sh=; lo=' '; ln=' ' ;;
   esac
   shopt -u nocasematch
   i=$((i+1))
@@ -194,16 +210,24 @@ wrap_opts() {  # wrapper
     case "$w" in
       --) i=$((i+1)); break ;;
       --*=*|-) i=$((i+1)) ;;
-      --*) i=$((i+1)); case "$lo" in *" $w "*) i=$((i+1)) ;; esac ;;
+      --*) i=$((i+1)); long_takes "$w" "$lo" "$ln" && i=$((i+1)) ;;
       -*) i=$((i+1)); rest=${w#-}
           while [ -n "$sh" ] && [ -n "$rest" ]; do
             ch=${rest:0:1}; rest=${rest:1}
             case "$sh" in *"$ch"*) [ -z "$rest" ] && i=$((i+1)); break ;; esac
           done ;;
-      *) [ $pos -eq 1 ] || break
-         pos=0; i=$((i+1)) ;;
+      *) break ;;
     esac
   done
+  if [ -n "$pos" ] && [ $i -lt $n ]; then
+    w=${ws[$i]}; d=$w
+    [ "$pos" = dur ] && d=${w%[smhd]}
+    case "$d" in
+      ''|*[!0-9.]*|*.*.*) ;;
+      *[0-9]*) [ "$pos" = num ] && case "$d" in *.*) d= ;; esac
+               [ -n "$d" ] && i=$((i+1)) ;;
+    esac
+  fi
   shopt -s nocasematch
 }
 
