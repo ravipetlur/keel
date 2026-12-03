@@ -767,13 +767,12 @@ finish() {
 # of nesting it is not scanned (returns 1): then a dotenv-like name or a store-read word in it is denied
 # (fail closed), and anything else is allowed.
 rescan() {  # command text
-  local sc=$1 amp='&' bt='`' sub_out rw
-  sc=${sc//$'\001'/;}; sc=${sc//$'\002'/"$amp"}; sc=${sc//$'\003'/|}; sc=${sc//$'\004'/(}
-  sc=${sc//$'\005'/)}; sc=${sc//$'\006'/<}; sc=${sc//$'\007'/>}; sc=${sc//$'\010'/"$bt"}
-  sc=${sc//$'\016'/$nl}; sc=${sc//"$qs"/ }; sc=${sc//"$qt"/$'\t'}
+  local sc sub_out rw
+  # One tr turns every placeholder back: bash 3.2's ${x//…} is far too slow on a long string.
+  sc=$(printf '%s' "$1" | tr '\001\002\003\004\005\006\007\010\016\024\025' ';&|()<>`\n \t')
   if [ "${SCAN_DEPTH:-0}" -ge 2 ]; then
     case "$sc" in *find-generic-password*|*store.ps1*|*secret-tool*lookup*|*secret-tool*search*) deny_store ;; esac
-    for rw in ${sc//[\"\';\&\|\(\)\<\>\`]/ }; do is_dotenv "$rw" && deny_dotenv "$rw"; done
+    for rw in $(printf '%s' "$sc" | tr "\"';&|()<>\`" '          '); do is_dotenv "$rw" && deny_dotenv "$rw"; done
     return 1
   fi
   sub_out=$(ask_env=0; SCAN_DEPTH=$((SCAN_DEPTH+1)); scan "$sc"; finish)
@@ -972,7 +971,7 @@ END {
 hx='[0-9a-f]'
 case "$segs" in
   *find-generic-password*|*dump-keychain*|*secret-tool*|*store.ps1*)
-    sw=${segs//"$qs"/ }; sw=${sw//"$qt"/$'\t'}   # quoted spaces split words here, as they always did
+    sw=$(printf '%s' "$segs" | tr '\024\025' ' \t')   # quoted spaces split words here, as they always did
     allw=($sw)
     fgp=0 dump=0 keel=0 wg=0 dflag=0 st=0 look=0 ps1=0 psh=0
     for a in ${allw[@]+"${allw[@]}"}; do

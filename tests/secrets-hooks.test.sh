@@ -1081,5 +1081,16 @@ check "guard: awk '{ print \$1 }' .env still denied" '"deny"' "$(guard_bash "awk
 check "guard: cat {.env,x} unquoted still denied"     '"deny"' "$(guard_bash 'cat {.env,x}')"
 check "guard: cat {x,y,.env.local} still denied"      '"deny"' "$(guard_bash 'cat {x,y,.env.local}')"
 
+
+# Follow-up 2, NB2: placeholders turn back with one tr, not bash 3.2's slow ${x//…} on a long string
+bc200="bash -c '$(i=0; while [ $i -lt 200 ]; do printf 'echo "line %d with some text here"\n' $i; i=$((i+1)); done)'"
+TIMEFORMAT=%R; t=$( { time guard_bash "$bc200" "$gd_env" >"$tmp/bc200.out"; } 2>&1 )
+check "guard: a 200-line bash -c script is fast" 'fast' "$(fast "$t" 0.5)"
+check "guard: a 200-line bash -c script passes" '' "$(cat "$tmp/bc200.out")"
+kclabel="security find-generic-password -s keel -l \"$(head -c 20000 /dev/zero | tr '\0' 'x' | sed 's/xxxx/x y /g')\" -w"
+TIMEFORMAT=%R; t=$( { time guard_bash "$kclabel" >"$tmp/kc.out"; } 2>&1 )
+check "guard: a keychain read with a 20 KB quoted label is fast" 'fast' "$(fast "$t" 0.5)"
+check "guard: a keychain read with a 20 KB quoted label is denied" '"deny"' "$(cat "$tmp/kc.out")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]
