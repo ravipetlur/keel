@@ -1231,5 +1231,18 @@ check "guard: ../sib/sub too" '' "$(guard_bash 'rg --hidden KEY ../sib/sub' "$pp
 rm "$pp/.gitignore"
 check "guard: ../sib once the outer repo doesn't ignore it is denied" '"deny"' "$(guard_bash 'rg --hidden KEY ../sib' "$pp/w/b")"
 
+# Closing commit: gtimeout (GNU timeout under Homebrew's name) has timeout's grammar; doas's -u, -C and
+# -a take an operand
+for c in 'gtimeout 10 cat .env' 'gtimeout -s KILL 10 cat .env' 'gtimeout --kill-after=5 10 cat .env' \
+         'gtimeout --sig TERM 10 cat .env' 'gtimeout -- 10 cat .env' 'gtimeout inf cat .env' \
+         'doas -u root cat .env' 'doas -uroot cat .env' 'doas -n -u root cat .env' 'doas -nu root cat .env' \
+         'doas -C /etc/doas.conf cat .env' 'doas -a bsdauth cat .env' 'doas -- cat .env' 'doas cat .env' \
+         'doas -u root gtimeout 10 grep KEY .env'; do
+  check "guard: $c denied" '"deny"' "$(guard_bash "$c")"
+done
+for c in 'gtimeout 10 npm test' 'gtimeout cat .env' 'doas -u root ls' 'doas -C /etc/doas.conf ls' 'doas -u root cat notes.txt'; do
+  check "guard: $c passes" '' "$(guard_bash "$c")"
+done
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

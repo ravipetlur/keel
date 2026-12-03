@@ -149,7 +149,7 @@ has_manifest() {
 }
 
 readers=" cat tac head tail less more sed awk gawk mawk grep egrep fgrep rg ag ack bat batcat nl cut sort uniq tr od xxd hexdump strings base64 paste column fold diff comm join pr rev fmt expand "
-wrappers=" sudo command builtin exec time nohup nice xargs timeout ionice stdbuf chrt "
+wrappers=" sudo doas command builtin exec time nohup nice xargs timeout gtimeout ionice stdbuf chrt "
 skipwords=" { } ! then do else if elif while until "
 mk=$'\017'                   # segment from a heredoc body given to a non-shell interpreter
 pm=$'\021'                   # segment whose stdin is a pipe
@@ -196,7 +196,9 @@ wrap_opts() {  # wrapper
              lo=' --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user '
              ln=' --askpass --background --bell --preserve-env --edit --set-home --help --login --remove-timestamp --reset-timestamp --list --non-interactive --no-update --preserve-groups --stdin --shell --version --validate ' ;;
     nice)    sh=n; lo=' --adjustment '; ln=' --help --version ' ;;
-    timeout) sh=sk; lo=' --signal --kill-after '; ln=' --foreground --preserve-status --verbose --help --version '; pos=dur ;;
+    doas)    sh=aCu; lo=' '; ln=' ' ;;
+    timeout|gtimeout)   # gtimeout: GNU timeout under Homebrew's name
+             sh=sk; lo=' --signal --kill-after '; ln=' --foreground --preserve-status --verbose --help --version '; pos=dur ;;
     ionice)  sh=cnpPu; lo=' --class --classdata --pid --pgid --uid '; ln=' --ignore --help --version ' ;;
     stdbuf)  sh=ioe; lo=' --input --output --error '; ln=' --help --version ' ;;
     chrt)    sh=TPD; lo=' --sched-runtime --sched-period --sched-deadline '
