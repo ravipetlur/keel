@@ -973,5 +973,36 @@ done
 check "guard: FOO=\"a b\" cat .env is still cat"  '"deny"' "$(guard_bash 'FOO="a b" cat .env' "$gd_sp")"
 check "guard: bash -c \"cat '.env'\" still denied" '"deny"' "$(guard_bash "bash -c \"cat '.env'\"" "$gd_sp")"
 
+
+# Follow-up F7: the guard asks other repositories (siblings, submodules), so their config must never run
+# code: core.fsmonitor here points at a script that would leave a marker
+gd_fm="$tmp/guard-fsm"; mkdir -p "$gd_fm"
+printf '#!/bin/sh\necho ran >> "%s"\nexit 1\n' "$gd_fm/marker" > "$gd_fm/fsmonitor.sh"; chmod +x "$gd_fm/fsmonitor.sh"
+for x in a b; do git init -q "$gd_fm/$x"; printf '.env\n' > "$gd_fm/$x/.gitignore"; printf 'K=1\n' > "$gd_fm/$x/.env"; done
+git -C "$gd_fm/b" config core.fsmonitor "$gd_fm/fsmonitor.sh"; git -C "$gd_fm/a" config core.fsmonitor "$gd_fm/fsmonitor.sh"
+check "guard: Grep into a sibling repo with an fsmonitor, gitignored .env passes" '' "$(guard_grepm ../b '' content '' "$gd_fm/a")"
+check "guard: rg --hidden in a repo with an fsmonitor, gitignored .env passes"    '' "$(guard_bash 'rg --hidden KEY' "$gd_fm/a")"
+printf 'K=1\n' > "$gd_fm/b/prod.env"
+check "guard: the sibling's non-ignored dotenv is still read"                     '"deny"' "$(guard_bash 'rg KEY ../b' "$gd_fm/a")"
+check "guard: no repository's fsmonitor ever ran" '' "$(cat "$gd_fm/marker" 2>/dev/null)"
+
+# Follow-up F8: git's answers compare byte for byte: an ignored .ENV doesn't make .env ignored where
+# the filesystem tells them apart
+gd_cs="$tmp/guard-case"; mkdir -p "$gd_cs"; : > "$gd_cs/case-probe"
+[ -e "$gd_cs/CASE-PROBE" ] && skip_begin "case-insensitive filesystem: .ENV and .env are one file here"
+git init -q "$gd_cs/r"; printf '.ENV\n' > "$gd_cs/r/.gitignore"; printf 'K=1\n' > "$gd_cs/r/.ENV"; printf 'K=1\n' > "$gd_cs/r/.env"
+check "guard: an ignored .ENV doesn't hide the .env beside it" 'read \./\.env, which' "$(guard_bash 'rg --hidden KEY' "$gd_cs/r")"
+skip_end
+# The same on any filesystem: a git whose check-ignore answers in upper case must not make .env ignored
+gd_up="$tmp/upper-git"; mkdir -p "$gd_up"; realgit=$(command -v git)
+cat > "$gd_up/git" <<EOF
+#!/usr/bin/env bash
+# git whose check-ignore answers in upper case (the guard must compare its answers byte for byte)
+for a in "\$@"; do [ "\$a" = check-ignore ] && { tr 'a-z' 'A-Z'; exit 0; }; done
+exec "$realgit" "\$@"
+EOF
+chmod +x "$gd_up/git"
+check "guard: git's answer .ENV doesn't count for .env" 'read \./\.env, which' "$(PATH="$gd_up:$PATH" guard_bash 'rg --hidden KEY' "$gd_hid")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

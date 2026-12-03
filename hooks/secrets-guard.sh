@@ -15,6 +15,10 @@ shopt -s nocasematch         # every case/[[ ]] match below ignores case
 [ "${KEEL_SECRETS:-}" = "off" ] && { cat >/dev/null 2>&1; exit 0; }
 command -v jq >/dev/null 2>&1 || { cat >/dev/null 2>&1; exit 0; }
 
+# git for the guard: the hook may ask a repository it doesn't trust (a sibling repo, a submodule, a
+# clone), so its config never gets to run code here: no fsmonitor, and no hooks.
+g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"; }
+
 decide() {
   jq -cn --arg d "$1" --arg r "$2" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:$d,permissionDecisionReason:$r}}'
@@ -139,7 +143,7 @@ esac
 # The env-dump ask applies only where the project keeps a .keel/secrets manifest.
 has_manifest() {
   local top
-  top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || top=$cwd
+  top=$(g -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || top=$cwd
   [ -f "$top/.keel/secrets" ]
 }
 
@@ -387,7 +391,7 @@ sub_root() {  # root → rr
   local sfx probe top
   case "$1" in
     "$st"*) sfx=${1#"$st"}
-            top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.$sfx; [ -e "$cwd/$rr" ] || rr=.; return 0; }
+            top=$(g -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.$sfx; [ -e "$cwd/$rr" ] || rr=.; return 0; }
             rr=$top$sfx; [ -e "$rr" ] || rr=$top; return 0 ;;
   esac
   sfx=${1#"$sb"}
@@ -395,7 +399,7 @@ sub_root() {  # root → rr
   case "$probe" in *[\*\?\[]*) probe=${probe%%[\*\?\[]*}; probe=${probe%/*} ;; esac
   rr=.$sfx
   [ -e "$cwd/.$probe" ] && return 0
-  top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.; return 0; }
+  top=$(g -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.; return 0; }
   if [ -e "$top$probe" ]; then rr=$top$sfx; else rr=$top; fi
 }
 # Which of these paths does git ignore? Paths come one per line as find printed them (from cwd, or
@@ -403,13 +407,13 @@ sub_root() {  # root → rr
 # (-z), so git never quotes a name (non-ASCII ones included). One call asks cwd's repository. When a path
 # lies outside it (a sibling repo, a submodule, a repo inside a folder that isn't one), each path is asked
 # of its own repository instead, one call per repository, and a path in none is not ignored.
-ignored_of() {  # paths → IGN
+ignored_of() {  # paths → IGN; called with nocasematch off, so names compare byte for byte
   local list=$1 out rc p a d top oi=$IFS tab=$'\t' dcache=$'\n' k j n
   local -a gtop=() gabs=() gorig=()
   IGN=
   while [ "${list%"$nl"}" != "$list" ]; do list=${list%"$nl"}; done   # no empty path for git
   [ -n "$list" ] || return 0
-  out=$(printf '%s\n' "$list" | tr '\n' '\0' | git -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
+  out=$(printf '%s\n' "$list" | tr '\n' '\0' | g -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
   if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then IGN=$out; return 0; fi
   IFS=$nl
   for p in $list; do
@@ -418,7 +422,7 @@ ignored_of() {  # paths → IGN
     d=${a%/}; d=${d%/*}; [ -n "$d" ] || d=/
     case "$dcache" in
       *"$nl$d$tab"*) top=${dcache#*"$nl$d$tab"}; top=${top%%"$nl"*} ;;
-      *) top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || top=; dcache="$dcache$d$tab$top$nl" ;;
+      *) top=$(g -C "$d" rev-parse --show-toplevel 2>/dev/null) || top=; dcache="$dcache$d$tab$top$nl" ;;
     esac
     [ -n "$top" ] || continue
     j=0; n=${#gtop[@]}
@@ -428,7 +432,7 @@ ignored_of() {  # paths → IGN
   done
   j=0
   while [ $j -lt ${#gtop[@]} ]; do
-    out=$(printf '%s' "${gabs[$j]}" | tr '\n' '\0' | git -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')
+    out=$(printf '%s' "${gabs[$j]}" | tr '\n' '\0' | g -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')
     if [ -n "$out" ]; then
       set -- ${gorig[$j]}; k=0
       for a in ${gabs[$j]}; do
@@ -445,7 +449,7 @@ ignored_of() {  # paths → IGN
 ignored_root() {  # root → 0 when git ignores it
   local a
   case "$1" in /*|?:/*) a=$1 ;; *) a=$cwd/$1 ;; esac
-  git -C "${a%/*}" check-ignore -q -- "${a##*/}" 2>/dev/null
+  g -C "${a%/*}" check-ignore -q -- "${a##*/}" 2>/dev/null
 }
 # A recursive search reads each dotenv file below its roots unless the includes or excludes leave it out.
 # rg also skips hidden files (unless --hidden, -. or -uu) and ignored ones (unless -u, --unrestricted or
@@ -521,8 +525,8 @@ search_dotenv() {  # tool, deref, search paths...
     if [ $covered -eq 0 ]; then cands+=("$f"); croot+=("$fr"); cforce+=("$RB"); canc+=("$RANC"); fi
   done
   IFS=$oi
-  shopt -s nocasematch
-  [ ${#cands[@]} -eq 0 ] && return 0
+  # Paths compare byte for byte from here (git's answers included): .ENV is not .env on Linux.
+  [ ${#cands[@]} -eq 0 ] && { shopt -s nocasematch; return 0; }
   if [ $ignoff -eq 0 ]; then      # a path in no git repo is not ignored
     iroots=
     for r in "${roots[@]}"; do
@@ -545,8 +549,10 @@ search_dotenv() {  # tool, deref, search paths...
       case "$nl$ign$nl" in *"$nl$f$nl"*) ;; *) deny_search "$f" ;; esac
       k=$((k+1))
     done
+    shopt -s nocasematch
     return 0
   fi
+  shopt -s nocasematch
   deny_search "${cands[0]}"
 }
 # Values of search options: include and exclude globs, -d recurse, and rg's types.
