@@ -250,9 +250,10 @@ for os in macos linux windows; do
   capin $'abcdefgh2\r\n\r\n\n' ks "$p" set CRLF_K --stdin
   check "$os: several trailing CRLFs stripped" "same" "$(rt "$p" CRLF_K abcdefgh2)"
   capin $'abcdefgh3\r' ks "$p" set CRLF_K --stdin
-  # Git Bash's command substitution drops a trailing CR. keel's own reads now keep it with a sentinel, but
-  # that is unproven on Windows, so both checks skip there.
-  skip_if_win "Git Bash: \$( ) drops a trailing CR"
+  # On Git Bash a lone trailing CR is lost somewhere between set and run, and the cause is not known yet.
+  # c4bcb7f blamed the test's own $( ), but that was a guess no Windows run confirmed. Both checks skip
+  # there until it is diagnosed; they still run everywhere else.
+  skip_if_win "Git Bash: a lone trailing CR is lost, cause undiagnosed"
   check "$os: a lone trailing CR is kept" "same" "$(rt "$p" CRLF_K $'abcdefgh3\r')"
   export EXPECT=$'abcdefgh3\r'; cap ks "$p" run --only CRLF_K -- sh -c '[ "$CRLF_K" = "$EXPECT" ] && echo kept'; unset EXPECT
   check "$os: run injects a lone trailing CR" "^kept$" "$out"
