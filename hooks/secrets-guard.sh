@@ -751,13 +751,19 @@ finish() {
 }
 
 # A command string inside this one (sh -c, eval, env -S) is scanned as a command of its own, with its
-# placeholder bytes turned back into what they stand for. SCAN_DEPTH limits the recursion.
+# placeholder bytes turned back into what they stand for. Returns 0 when it was scanned. Past two levels
+# of nesting it is not scanned (returns 1): then a dotenv-like name or a store-read word in it is denied
+# (fail closed), and anything else is allowed.
 rescan() {  # command text
-  local sc=$1 amp='&' bt='`' sub_out
-  [ "${SCAN_DEPTH:-0}" -lt 2 ] || return 0
+  local sc=$1 amp='&' bt='`' sub_out rw
   sc=${sc//$'\001'/;}; sc=${sc//$'\002'/"$amp"}; sc=${sc//$'\003'/|}; sc=${sc//$'\004'/(}
   sc=${sc//$'\005'/)}; sc=${sc//$'\006'/<}; sc=${sc//$'\007'/>}; sc=${sc//$'\010'/"$bt"}
   sc=${sc//$'\016'/$nl}; sc=${sc//"$qs"/ }; sc=${sc//"$qt"/$'\t'}
+  if [ "${SCAN_DEPTH:-0}" -ge 2 ]; then
+    case "$sc" in *find-generic-password*|*store.ps1*|*secret-tool*lookup*|*secret-tool*search*) deny_store ;; esac
+    for rw in ${sc//[\"\';\&\|\(\)\<\>\`]/ }; do is_dotenv "$rw" && deny_dotenv "$rw"; done
+    return 1
+  fi
   sub_out=$(ask_env=0; SCAN_DEPTH=$((SCAN_DEPTH+1)); scan "$sc"; finish)
   if [ -n "$sub_out" ]; then
     case "$sub_out" in
@@ -765,6 +771,7 @@ rescan() {  # command text
       *) printf '%s\n' "$sub_out"; exit 0 ;;
     esac
   fi
+  return 0
 }
 
 # Scan one command string. SCAN_DEPTH limits bash -c recursion.
@@ -1019,16 +1026,31 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       is_env=1; i=$((i+1)); continue
     fi
     if [ $is_env -eq 1 ]; then
-      # env -S STRING (--split-string): STRING holds the command and its first arguments
+      # env -S STRING (--split-string, or any prefix of it; S anywhere in a cluster such as -iS) holds the
+      # command, its first arguments and maybe more env options: it is scanned as `env STRING …`.
+      # -u, -C and -P take an operand, so the word after them is not the command.
       shopt -u nocasematch
+      esk=1
       case "$w" in
-        -S|--split-string) envs=" ${ws[*]:$((i+1))}" ;;
-        -S?*) envs="${w#-S} ${ws[*]:$((i+1))}" ;;
-        --split-string=*) envs="${w#--split-string=} ${ws[*]:$((i+1))}" ;;
+        --*=*) eo=${w%%=*}; eo=${eo#--}
+               case "split-string" in "$eo"*) envs="${w#*=} ${ws[*]:$((i+1))}" ;; esac ;;
+        --?*) eo=${w#--}
+              case "split-string" in "$eo"*) envs=" ${ws[*]:$((i+1))}" ;; esac
+              case "unset" in "$eo"*) esk=2 ;; esac
+              case "chdir" in "$eo"*) esk=2 ;; esac ;;
+        -?*) ecl=${w#-}; ek=0
+             while [ $ek -lt ${#ecl} ]; do
+               ech=${ecl:$ek:1}; erest=${ecl:$((ek+1))}
+               case "$ech" in
+                 S) envs="$erest ${ws[*]:$((i+1))}"; break ;;
+                 u|C|P) [ -z "$erest" ] && esk=2; break ;;
+               esac
+               ek=$((ek+1))
+             done ;;
       esac
       shopt -s nocasematch
       [ -n "$envs" ] && break
-      case "$w" in -*) i=$((i+1)); continue ;; esac
+      case "$w" in -*) i=$((i+esk)); continue ;; esac
     fi
     case "$wrappers" in
       *" $b "*) [ "$b" = xargs ] && pin=0       # xargs turns the pipe into arguments
@@ -1039,7 +1061,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
     break
   done
 
-  if [ -n "$envs" ]; then rescan "$envs"; continue; fi
+  if [ -n "$envs" ] && rescan "env $envs"; then continue; fi
   if [ $i -ge $n ]; then
     # Nothing after env (and its assignments) means it prints the environment.
     [ $is_env -eq 1 ] && envask

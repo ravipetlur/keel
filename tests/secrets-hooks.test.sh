@@ -1019,5 +1019,20 @@ for c in 'security find-generic-password -s keel -l "keel: API_KEY (proj)" -w' '
   check "guard: keychain read with quoted words [$c]" '"deny"' "$(guard_bash "$c")"
 done
 
+
+# Follow-up F10: past two levels of nesting, a dotenv-like name or a store-read word is denied (fail
+# closed); an env -S string is scanned as env's own arguments; env options that take an operand skip it
+check "guard: three levels of bash -c reading .env" '"deny"' "$(guard_bash "bash -c \"bash -c \\\"bash -c 'cat .env'\\\"\"")"
+check "guard: three levels of bash -c reading the keychain" '"deny"' "$(guard_bash "bash -c \"bash -c \\\"bash -c 'security find-generic-password -s keel -w'\\\"\"")"
+check "guard: three levels of a harmless bash -c pass" '' "$(guard_bash "bash -c \"bash -c \\\"bash -c 'echo hi'\\\"\"")"
+for c in 'env -S "-i cat .env"' 'env -S "FOO=1 cat .env"' 'env -iS "cat .env"' 'env -iS"cat .env"' 'env --sp "cat .env"' \
+         'env --sp="cat .env"' 'env -u HOME cat .env' 'env --unset HOME cat .env' 'env -C /tmp cat .env'; do
+  check "guard: env options and split strings [$c]" '"deny"' "$(guard_bash "$c")"
+done
+for c in 'env -C /tmp ls' 'env -u HOME ls' 'env -iS "npm test"' 'env FOO=1 npm test'; do
+  check "guard: env options and split strings pass [$c]" '' "$(guard_bash "$c")"
+done
+check "guard: env -u NAME alone still prints the environment" '"ask"' "$(guard_bash 'env -u HOME' "$gd_on")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

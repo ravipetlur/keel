@@ -214,6 +214,8 @@ The guard and the paste hook are string matching, like [`careful`](hooks.md#care
 | Not caught: a shell loop reads it | `while read l; do …; done < .env` |
 | Not caught: the name is built or changed first | `cd sub && cat .e*`, or a symlink to a dotenv under another name |
 | Not caught: search options that follow links or come from config | `rg -L`, or options set in a `RIPGREP_CONFIG_PATH` file |
+| Not caught: `env -S` escape sequences | keel splits an `env -S` string on spaces only, so `\_`, `\t` and `${…}` inside it are not expanded: `env -S 'cat\_.env'` |
+| Checked by name only: more than two levels of nested shells | In `bash -c "bash -c \"bash -c '…'\""`, the innermost command is not parsed: a dotenv-like name or a keychain read in it is denied, anything else passes |
 | Not caught: a search deeper than 4 levels, or inside `node_modules`, `.git`, `vendor` or `.venv` below the folder searched | `grep -r` of a tree with a dotenv five folders down |
 | Not caught: a command that prints values it loaded from a dotenv or the environment | `npm run env`, `docker compose config`, `source .env && echo $API_KEY` |
 | Blocked more than needed (the safe direction) | `rg TODO $(git diff --name-only)` in a repo with a non-hidden `.env`-style file that isn't gitignored |
