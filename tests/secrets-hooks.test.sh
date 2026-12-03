@@ -1244,5 +1244,15 @@ for c in 'gtimeout 10 npm test' 'gtimeout cat .env' 'doas -u root ls' 'doas -C /
   check "guard: $c passes" '' "$(guard_bash "$c")"
 done
 
+# Closing commit: repo_top resolves a folder physically, so link/../sib is the sib beside the link's target,
+# in that repository, as the system opens it. Here cwd's repo C ignores *.env and O doesn't.
+skip_if_nosym
+lk="$tmp/lk"; mkdir -p "$lk/C" "$lk/O/inner" "$lk/O/sib"; git -C "$lk/C" init -q; git -C "$lk/O" init -q
+printf '*.env\n' > "$lk/C/.gitignore"; printf 'A=1\n' > "$lk/O/sib/app.env"; ln -s "$lk/O/inner" "$lk/C/link"
+check "guard: link/../sib in a repo that doesn't ignore it is denied" '"deny"' "$(guard_bash 'rg --hidden KEY link/../sib' "$lk/C")"
+printf '*.env\n' > "$lk/O/.gitignore"; rm "$lk/C/.gitignore"
+check "guard: link/../sib in a repo that ignores it passes" '' "$(guard_bash 'rg --hidden KEY link/../sib' "$lk/C")"
+skip_end
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

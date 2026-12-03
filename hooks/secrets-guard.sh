@@ -47,6 +47,7 @@ cwd=${fields%%"$nl"*};    cmd=${fields#*"$nl"}
 cmd=${cmd%"$nl#"}            # drop the sentinel line (command-less payloads would shift fields)
 [ -n "$cwd" ] || cwd=$PWD
 case "${OSTYPE:-}" in msys*|cygwin*) cwd=${cwd//\\//}; g_path=${g_path//\\//} ;; esac   # Git Bash: C:\x\y is C:/x/y
+pwdf=-P; case "${OSTYPE:-}" in msys*) pwdf=-W ;; esac   # a physical path; Git Bash's in C:/ form, for git.exe
 
 # dotenv basename: .env, .env.*, *.env, .envrc, .envrc.*; templates (.example .sample .template .dist .defaults) are fine
 is_dotenv() {
@@ -501,35 +502,22 @@ sub_root() {  # root → rr
   top=$(g -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.; return 0; }
   if [ -e "$top$probe" ]; then rr=$top$sfx; else rr=$top; fi
 }
-# An absolute folder path with its . and .. parts resolved by name and doubled slashes folded, in NP
-# (C:/x/../y is C:/y on Git Bash). A relative path is left as it is.
-norm_dir() {  # folder → NP
-  local p=$1 pre s n=0 IFS=/
-  local -a parts out
-  case "$p" in */.|*/..|*/./*|*/../*|*//*) ;; *) NP=$p; return 0 ;; esac
-  case "$p" in /*) pre=/; p=${p#/} ;; ?:/*) pre=${p%%/*}/; p=${p#*/} ;; *) NP=$p; return 0 ;; esac
-  parts=($p)
-  for s in ${parts[@]+"${parts[@]}"}; do
-    case "$s" in
-      ''|.) ;;
-      ..) [ $n -gt 0 ] && n=$((n-1)) ;;
-      *) out[$n]=$s; n=$((n+1)) ;;
-    esac
-  done
-  if [ $n -gt 0 ]; then NP="$pre${out[*]:0:$n}"; else NP=$pre; fi
-}
-# The top level of the repository that holds folder $1, in TOP (empty in none): the nearest folder at or
-# above it with a .git entry, found the way git and rg find it but with no process per folder. .. is
-# resolved first, so ../sib is never asked of the folder it was reached from. At the root the entry is
+# The top level of the repository that holds folder $1, in TOP (empty in none), and the folder's own
+# physical path in PHYS: symlinks and .. resolved by the system (cd -P), as it opens the files, so
+# link/../sib is the sib beside the link's target. Git Bash prints it in C:/ form, for git.exe. A folder
+# that can't be entered gets no top, so its paths count as not ignored (fail closed). The top is the
+# nearest folder at or above with a .git entry, the way git and rg find it; at the root the entry is
 # /.git (on MSYS, //.git would be a UNC path). Git itself is asked when GIT_DIR, GIT_WORK_TREE or
 # GIT_CEILING_DIRECTORIES changes how it finds one.
-repo_top() {  # folder → TOP
+repo_top() {  # folder → TOP, PHYS
   local x up
+  PHYS=$(CDPATH= cd -P -- "$1" 2>/dev/null && pwd $pwdf) || PHYS=
+  [ -n "$PHYS" ] || { TOP=; return 0; }
   if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_CEILING_DIRECTORIES:-}" ]; then
-    TOP=$(g -C "$1" rev-parse --show-toplevel 2>/dev/null) || TOP=
+    TOP=$(g -C "$PHYS" rev-parse --show-toplevel 2>/dev/null) || TOP=
     return 0
   fi
-  norm_dir "$1"; x=$NP
+  x=$PHYS
   while :; do
     case "$x" in */) [ -e "${x}.git" ] ;; *) [ -e "$x/.git" ] ;; esac && { TOP=$x; return 0; }
     up=${x%/*}; [ -n "$up" ] || up=/
@@ -540,11 +528,13 @@ repo_top() {  # folder → TOP
 }
 # Which of these paths does git ignore? Paths come one per line as find printed them (from cwd, or
 # absolute); a folder ends in "/". IGN gets the ignored ones, as given. Paths go to git NUL-separated
-# (-z), so git never quotes a name (non-ASCII ones included). One call asks cwd's repository. When a path
-# lies outside it (a sibling repo, a submodule, a repo inside a folder that isn't one), each path is asked
-# of its own repository instead, one call per repository, and a path in none is not ignored.
+# (-z), so git never quotes a name (non-ASCII ones included). One call asks cwd's repository, unless a
+# path holds a .. part: git folds those by name, and past a symlink that is another folder. When that
+# call can't answer for every path (one outside cwd's repository: a sibling repo, a submodule, a repo
+# inside a folder that isn't one), each path is asked of its own repository instead, by its physical
+# path, one call per repository, and a path in none is not ignored.
 ignored_of() {  # paths → IGN; called with nocasematch off, so names compare byte for byte
-  local list=$1 out rc p a d top oi=$IFS tab=$'\t' dcache=$'\n' k j n x iset tdir
+  local list=$1 out rc p a d b top pd e oi=$IFS tab=$'\t' dcache=$'\n' k j n x iset tdir
   local -a gtop=() gabs=() gorig=()
   IGN=
   while [ "${list%"$nl"}" != "$list" ]; do list=${list%"$nl"}; done   # no empty path for git
@@ -553,7 +543,7 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
   # repository), and where SIGPIPE is ignored the writer would report the broken pipe. When cwd is in
   # no repository, git isn't asked at all.
   IFS=$nl
-  repo_top "$cwd"
+  case "$nl$list" in *"$nl../"*|*/../*) TOP= ;; *) repo_top "$cwd" ;; esac
   if [ -n "$TOP" ]; then
     out=$(printf '%s\0' $list 2>/dev/null | g -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
     if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then IGN=$out; IFS=$oi; return 0; fi
@@ -561,12 +551,14 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
   for p in $list; do
     [ -n "$p" ] || continue
     case "$p" in /*|?:/*) a=$p ;; *) a=$cwd/$p ;; esac
-    d=${a%/}; d=${d%/*}; [ -n "$d" ] || d=/
-    case "$dcache" in
-      *"$nl$d$tab"*) top=${dcache#*"$nl$d$tab"}; top=${top%%"$nl"*} ;;
-      *) repo_top "$d"; top=$TOP; dcache="$dcache$d$tab$top$nl" ;;
+    b=${a%/}; d=${b%/*}; [ -n "$d" ] || d=/
+    b=${b##*/}; case "$a" in */) b=$b/ ;; esac
+    case "$dcache" in       # per folder: its top, a tab, its physical path
+      *"$nl$d$tab"*) e=${dcache#*"$nl$d$tab"}; e=${e%%"$nl"*}; top=${e%%"$tab"*}; pd=${e#*"$tab"} ;;
+      *) repo_top "$d"; top=$TOP; pd=$PHYS; dcache="$dcache$d$tab$top$tab$pd$nl" ;;
     esac
     [ -n "$top" ] || continue
+    case "$pd" in */) a=$pd$b ;; *) a=$pd/$b ;; esac      # git gets the physical path
     j=0; n=${#gtop[@]}
     while [ $j -lt $n ] && [ "${gtop[$j]}" != "$top" ]; do j=$((j+1)); done
     [ $j -lt $n ] || { gtop[$j]=$top; gabs[$j]=; gorig[$j]=; }
