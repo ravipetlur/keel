@@ -237,6 +237,7 @@ It matches well-known key formats: Anthropic, OpenAI, GitHub, AWS, Slack, Stripe
 | Blocked by mistake | A long hyphenated phrase that starts with `sk-` and contains a digit, such as a project name with a year in it |
 | Not caught on purpose | An AWS key id ending in `EXAMPLE`, as in AWS's documentation |
 | Not caught | An Anthropic or OpenAI key with no digit in it, or any value with no known format |
+| Unverified on Windows | A key right after a lone carriage return (a CR with no newline after it). Under Git Bash the CR is lost on the way to the check, and the cause is not known yet, so that test skips there |
 
 ### run and masking
 
