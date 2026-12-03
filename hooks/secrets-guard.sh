@@ -149,7 +149,7 @@ has_manifest() {
 }
 
 readers=" cat tac head tail less more sed awk gawk mawk grep egrep fgrep rg ag ack bat batcat nl cut sort uniq tr od xxd hexdump strings base64 paste column fold diff comm join pr rev fmt expand "
-wrappers=" sudo command builtin exec time nohup nice xargs "
+wrappers=" sudo command builtin exec time nohup nice xargs timeout ionice stdbuf chrt "
 skipwords=" { } ! then do else if elif while until "
 mk=$'\017'                   # segment from a heredoc body given to a non-shell interpreter
 pm=$'\021'                   # segment whose stdin is a pipe
@@ -168,6 +168,43 @@ unph() {
   case "$1" in *["$phs"]*) ;; *) REPLY=$1; return 0 ;; esac
   if [ ${#1} -gt 256 ]; then REPLY=$(printf '%s' "$1" | tr "$phs" ' \t{},'); return 0; fi
   REPLY=${1//"$qs"/ }; REPLY=${REPLY//"$qt"/$'\t'}; REPLY=${REPLY//"$ob"/$lb}; REPLY=${REPLY//"$cb"/$rb}; REPLY=${REPLY//"$cm"/,}
+}
+
+# Move i (in ws, of n words) from a wrapper to the word after its own options. Options that take an
+# operand (letters in sh, long names in lo) skip it too: in the same word (-uroot, --user=root) or the
+# next (-u root, --user root). In a cluster (-Eu root) the first such letter takes the rest of the word,
+# or the next word. timeout's DURATION and chrt's priority come before the command (pos). Letters are
+# compared case-sensitively: sudo's -u takes an operand, its -U is another option that does too, -H none.
+wrap_opts() {  # wrapper
+  local w sh lo pos=0 ch rest
+  case "$1" in
+    sudo)    sh=aCcDghpRrTtUu
+             lo=' --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user ' ;;
+    nice)    sh=n; lo=' --adjustment ' ;;
+    timeout) sh=sk; lo=' --signal --kill-after '; pos=1 ;;
+    ionice)  sh=cnpPu; lo=' --class --classdata --pid --pgid --uid ' ;;
+    stdbuf)  sh=ioe; lo=' --input --output --error ' ;;
+    chrt)    sh=TPD; lo=' --sched-runtime --sched-period --sched-deadline '; pos=1 ;;
+    *)       sh=; lo=' ' ;;
+  esac
+  shopt -u nocasematch
+  i=$((i+1))
+  while [ $i -lt $n ]; do
+    w=${ws[$i]}
+    case "$w" in
+      --) i=$((i+1)); break ;;
+      --*=*|-) i=$((i+1)) ;;
+      --*) i=$((i+1)); case "$lo" in *" $w "*) i=$((i+1)) ;; esac ;;
+      -*) i=$((i+1)); rest=${w#-}
+          while [ -n "$sh" ] && [ -n "$rest" ]; do
+            ch=${rest:0:1}; rest=${rest:1}
+            case "$sh" in *"$ch"*) [ -z "$rest" ] && i=$((i+1)); break ;; esac
+          done ;;
+      *) [ $pos -eq 1 ] || break
+         pos=0; i=$((i+1)) ;;
+    esac
+  done
+  shopt -s nocasematch
 }
 
 globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=(); gci=0; CP_N=0; CP_P=0; CP_W=; aq=()
@@ -1132,8 +1169,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
     fi
     case "$wrappers" in
       *" $b "*) [ "$b" = xargs ] && pin=0       # xargs turns the pipe into arguments
-                i=$((i+1))
-                while [ $i -lt $n ]; do case "${ws[$i]}" in -*) i=$((i+1)) ;; *) break ;; esac; done
+                wrap_opts "$b"
                 continue ;;
     esac
     break

@@ -1141,5 +1141,34 @@ printf '.env\n' > "$ws40/r5/inner/.gitignore"
 check "guard: a nested repo's own ignored dotenv passes" '' "$(guard_bash 'rg --hidden KEY' "$ws40")"
 check "guard: the parallel ignore check still leaves no temp folder" '' "$(ls -A "$tmp/tdx")"
 
+# Follow-up 2, wrapper operands: a wrapper's options that take an operand (and timeout's DURATION, chrt's
+# priority) are skipped with their operand, so the command word after them is the real command
+for c in 'sudo -u root cat .env' 'sudo -uroot cat .env' 'sudo -Eu root cat .env' 'sudo -E -u root cat .env' \
+         'sudo --user root cat .env' 'sudo --user=root cat .env' 'sudo -g wheel cat .env' 'sudo --group wheel cat .env' \
+         'sudo -U bob cat .env' 'sudo --other-user bob cat .env' 'sudo -C 3 cat .env' 'sudo --close-from 3 cat .env' \
+         'sudo -h box cat .env' 'sudo --host box cat .env' 'sudo -p pw: cat .env' 'sudo --prompt pw: cat .env' \
+         'sudo -D /srv cat .env' 'sudo --chdir /srv cat .env' 'sudo -r role cat .env' 'sudo --role role cat .env' \
+         'sudo -t type cat .env' 'sudo --type type cat .env' 'sudo -T 10 cat .env' 'sudo --command-timeout 10 cat .env' \
+         'sudo -H cat .env' 'sudo -- cat .env' 'sudo -u root grep KEY .env' \
+         'nice -n 10 cat .env' 'nice -n10 cat .env' 'nice -n -5 cat .env' 'nice --adjustment 5 cat .env' \
+         'nice --adjustment=5 cat .env' 'nice -10 cat .env' \
+         'timeout 10 cat .env' 'timeout 10s cat .env' 'timeout -s KILL 10 cat .env' 'timeout -sKILL 10 cat .env' \
+         'timeout -k 5 10 cat .env' 'timeout --signal TERM 10 cat .env' 'timeout --kill-after=5 10 cat .env' \
+         'timeout --preserve-status 10 cat .env' 'timeout --foreground -k 1 10 cat .env' \
+         'ionice -c 2 cat .env' 'ionice -c2 -n7 cat .env' 'ionice -n 7 cat .env' 'ionice -t -c 3 cat .env' \
+         'ionice --class 2 cat .env' 'ionice --classdata 4 cat .env' \
+         'stdbuf -o L cat .env' 'stdbuf -oL cat .env' 'stdbuf -i 0 -e 0 cat .env' 'stdbuf --output=L cat .env' \
+         'stdbuf --output L cat .env' 'stdbuf --input 0 --error 0 cat .env' \
+         'chrt 10 cat .env' 'chrt -f 10 cat .env' 'chrt -r 5 cat .env' 'chrt --fifo 10 cat .env' \
+         'chrt -d -T 100 -D 200 0 cat .env' 'chrt -d --sched-runtime 100 --sched-deadline 200 0 cat .env' \
+         'sudo -u root nice -n 5 timeout 10 stdbuf -oL cat .env'; do
+  check "guard: $c denied" '"deny"' "$(guard_bash "$c")"
+done
+for c in 'sudo -u root ls' 'timeout 10 npm test' 'sudo -u root cat notes.txt' 'timeout 10 cat notes.txt' \
+         'nice -n 10 make' 'ionice -c 3 rsync -a src dst' 'ionice -c 3 -p 1234' 'stdbuf -oL tail -f app.log' \
+         'chrt -f 10 ./server' 'chrt -p 10 1234' 'sudo -H npm install' 'timeout --preserve-status 30 npm run build'; do
+  check "guard: $c passes" '' "$(guard_bash "$c")"
+done
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]
