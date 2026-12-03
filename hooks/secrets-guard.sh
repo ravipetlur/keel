@@ -31,10 +31,11 @@ input=$(cat)
 fields=$(printf '%s' "$input" | jq -r '([.tool_name // "", .tool_input.file_path // "", .tool_input.path // "",
   .tool_input.glob // "", .tool_input.output_mode // "", .tool_input.type // "", .cwd // ""]
   | map(tostring | gsub("[\u0001-\u001f]"; " ")) | .[]), (.tool_input.command // ""), "#"' 2>/dev/null) || exit 0
-# Native jq.exe (Windows) ends every line it writes in CRLF: without this, the tool would be "Bash\r"
-# and nothing would match. The fields' own CRs already became spaces; dropping a CR the command
-# held is harmless here.
-case "$fields" in *$'\r') fields=$(printf '%s' "$fields" | tr -d '\r') ;; esac
+# Native jq.exe (Windows) ends every line it writes in CRLF, so without this the tool would be "Bash\r"
+# and nothing would match. Git Bash's $( ) drops the last CR with its newline, so the CRs sit inside
+# the fields, before the "#" sentinel: look anywhere. The fields' own CRs already became spaces;
+# dropping a CR the command held is harmless here.
+case "$fields" in *$'\r'*) fields=$(printf '%s' "$fields" | tr -d '\r') ;; esac
 nl=$'\n'
 tool=${fields%%"$nl"*};   fields=${fields#*"$nl"}
 f_path=${fields%%"$nl"*}; fields=${fields#*"$nl"}

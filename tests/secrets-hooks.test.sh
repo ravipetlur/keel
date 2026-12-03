@@ -912,33 +912,46 @@ check "paste: real AWS key after the example"  'an AWS access key'  "$(paste_hoo
 
 
 
-# Follow-up F1: native jq.exe (Windows) ends every line in CRLF. Through a jq that does the same, neither
-# hook may fail open, and a heredoc's terminator must still match.
-crlf="$tmp/crlf-jq"; mkdir -p "$crlf"; realjq=$(command -v jq)
-cat > "$crlf/jq" <<EOF
+# Follow-up F1 and W: native jq.exe (Windows) ends every line in CRLF. Two fakes: one ends every line in
+# CRLF; the other is what the guard really captured on Windows (CI run 5): CRLF on every line, but the
+# final line, the "#" sentinel, without its CR, because Git Bash's $( ) drops a final CR with the newline.
+# Through either, neither hook may fail open, and a heredoc's terminator must still match.
+realjq=$(command -v jq); crlf_a="$tmp/crlf-jq-a"; crlf_b="$tmp/crlf-jq-b"; mkdir -p "$crlf_a" "$crlf_b"
+cat > "$crlf_a/jq" <<EOF
 #!/usr/bin/env bash
 # jq as Windows' native jq.exe writes: every line ends in CRLF
 set -o pipefail
 "$realjq" "\$@" | awk '{ printf "%s\r\n", \$0 }'
 EOF
-chmod +x "$crlf/jq"
-check "crlf jq: the fake writes CRLF" '\\r' "$(printf '{"a":"x"}' | "$crlf/jq" -r .a | od -c)"
-gcrlf() { printf '%s' "$1" | jq -Rsc --arg d "$(wpath "${2:-$gd_off}")" '{tool_name:"Bash",tool_input:{command:.},cwd:$d}' | PATH="$crlf:$PATH" "$HOOKS/secrets-guard.sh"; }
-hcrlf() { PATH="$crlf:$PATH" "$HOOKS/secrets-guard.sh"; }
-pcrlf() { jq -cn --arg p "$1" '{hook_event_name:"UserPromptSubmit",prompt:$p}' | PATH="$crlf:$PATH" "$HOOKS/secrets-paste.sh"; }
-check "crlf jq: Read .env denied"           '"deny"' "$(jq -cn --arg d "$(wpath "$gd_off")" '{tool_name:"Read",tool_input:{file_path:".env"},cwd:$d}' | hcrlf)"
-check "crlf jq: Grep glob .env* denied"     '"deny"' "$(jq -cn --arg d "$(wpath "$gd_off")" '{tool_name:"Grep",tool_input:{pattern:"K",glob:".env*"},cwd:$d}' | hcrlf)"
-check "crlf jq: Grep content reads cfg/prod.env" '"deny"' "$(jq -cn --arg d "$(wpath "$gd_cfg")" '{tool_name:"Grep",tool_input:{pattern:"K",output_mode:"content"},cwd:$d}' | hcrlf)"
-check "crlf jq: cat .env denied"            '"deny"' "$(gcrlf 'cat .env')"
-check "crlf jq: cat .env on a second line"  '"deny"' "$(gcrlf $'echo hi\ncat .env')"
-check "crlf jq: heredoc body still data"    ''       "$(gcrlf $'git commit -F - <<\'EOF\'\ncat .env\nEOF')"
-check "crlf jq: env asks in a manifest repo" '"ask"' "$(gcrlf 'env' "$gd_on")"
-check "crlf jq: grep -rn reads .env"        '"deny"' "$(gcrlf 'grep -rn KEY .' "$gd_env")"
-check "crlf jq: rg --hidden skips the gitignored .env" '' "$(gcrlf 'rg --hidden KEY' "$gd_ig")"
-check "crlf jq: ls passes"                  ''       "$(gcrlf 'ls -la')"
-check "crlf jq: the decision is valid JSON" '^deny$' "$(gcrlf 'cat .env' | jq -r '.hookSpecificOutput.permissionDecision')"
-check "crlf jq: paste blocks a key"         'a GitHub token' "$(pcrlf "line one"$'\n'"key: $k_gh")"
-check "crlf jq: paste passes plain text"    ''       "$(pcrlf $'please refactor\nthe parser')"
+cat > "$crlf_b/jq" <<EOF
+#!/usr/bin/env bash
+# what a Git Bash \$( ) captures from jq.exe: CRLF on every line but the last, which has no CR
+set -o pipefail
+"$realjq" "\$@" | awk '{ if (NR > 1) printf "%s\r\n", prev; prev = \$0 } END { if (NR) printf "%s\n", prev }'
+EOF
+chmod +x "$crlf_a/jq" "$crlf_b/jq"
+check "crlf jq: fake a writes CRLF" '\\r' "$(printf '{"a":"x"}' | "$crlf_a/jq" -r .a | od -c)"
+check "crlf jq: fake b ends its last line without CR" '# \\n *$' "$(printf '{"a":"x"}' | "$crlf_b/jq" -r '.a, "#"' | od -c | tr -s ' ')"
+check "crlf jq: fake b has CR inside" 'x \\r \\n' "$(printf '{"a":"x"}' | "$crlf_b/jq" -r '.a, "#"' | od -c | tr -s ' ')"
+for crlf in "$crlf_a" "$crlf_b"; do
+  cn=${crlf##*-}
+  gcrlf() { printf '%s' "$1" | jq -Rsc --arg d "$(wpath "${2:-$gd_off}")" '{tool_name:"Bash",tool_input:{command:.},cwd:$d}' | PATH="$crlf:$PATH" "$HOOKS/secrets-guard.sh"; }
+  hcrlf() { PATH="$crlf:$PATH" "$HOOKS/secrets-guard.sh"; }
+  pcrlf() { jq -cn --arg p "$1" '{hook_event_name:"UserPromptSubmit",prompt:$p}' | PATH="$crlf:$PATH" "$HOOKS/secrets-paste.sh"; }
+  check "crlf jq $cn: Read .env denied"           '"deny"' "$(jq -cn --arg d "$(wpath "$gd_off")" '{tool_name:"Read",tool_input:{file_path:".env"},cwd:$d}' | hcrlf)"
+  check "crlf jq $cn: Grep glob .env* denied"     '"deny"' "$(jq -cn --arg d "$(wpath "$gd_off")" '{tool_name:"Grep",tool_input:{pattern:"K",glob:".env*"},cwd:$d}' | hcrlf)"
+  check "crlf jq $cn: Grep content reads cfg/prod.env" '"deny"' "$(jq -cn --arg d "$(wpath "$gd_cfg")" '{tool_name:"Grep",tool_input:{pattern:"K",output_mode:"content"},cwd:$d}' | hcrlf)"
+  check "crlf jq $cn: cat .env denied"            '"deny"' "$(gcrlf 'cat .env')"
+  check "crlf jq $cn: cat .env on a second line"  '"deny"' "$(gcrlf $'echo hi\ncat .env')"
+  check "crlf jq $cn: heredoc body still data"    ''       "$(gcrlf $'git commit -F - <<\'EOF\'\ncat .env\nEOF')"
+  check "crlf jq $cn: env asks in a manifest repo" '"ask"' "$(gcrlf 'env' "$gd_on")"
+  check "crlf jq $cn: grep -rn reads .env"        '"deny"' "$(gcrlf 'grep -rn KEY .' "$gd_env")"
+  check "crlf jq $cn: rg --hidden skips the gitignored .env" '' "$(gcrlf 'rg --hidden KEY' "$gd_ig")"
+  check "crlf jq $cn: ls passes"                  ''       "$(gcrlf 'ls -la')"
+  check "crlf jq $cn: the decision is valid JSON" '^deny$' "$(gcrlf 'cat .env' | jq -r '.hookSpecificOutput.permissionDecision')"
+  check "crlf jq $cn: paste blocks a key"         'a GitHub token' "$(pcrlf "line one"$'\n'"key: $k_gh")"
+  check "crlf jq $cn: paste passes plain text"    ''       "$(pcrlf $'please refactor\nthe parser')"
+done
 check "paste: a key after a lone CR still blocks" 'a GitHub token' "$(paste_hook "see"$'\r'"$k_gh")"
 
 # Follow-up F2: git check-ignore quotes non-ASCII paths unless asked with -z: a gitignored dotenv in a
