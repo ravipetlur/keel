@@ -1092,5 +1092,26 @@ TIMEFORMAT=%R; t=$( { time guard_bash "$kclabel" >"$tmp/kc.out"; } 2>&1 )
 check "guard: a keychain read with a 20 KB quoted label is fast" 'fast' "$(fast "$t" 0.5)"
 check "guard: a keychain read with a 20 KB quoted label is denied" '"deny"' "$(cat "$tmp/kc.out")"
 
+
+# Follow-up 2, NB1 review: quoted { } and , are placeholders in the tokenizer, so only unquoted brace lists
+# expand, whatever else the word holds; past the 64-candidate cap, each brace item and each path segment
+# of the word is checked on its own. (Commands sit in variables: bash 3.2 brace-expands a "$(… "{a,b}" …)"
+# word in the test itself.)
+for c in 'cat "my app"/{.env,x}' "cat 'my app'/{x,.env.local}" 'cat {"a b",.env}' 'cat {x,".env"}' \
+         "bash -c 'cat {.env,x}'" "eval 'cat \"my app\"/{.env,x}'" "grep -E '(a|b){2,3}' .env" \
+         'cat {x,.env}{,.a}{,.b}{,.c}{,.d}{,.e}{,.f}{,.g}' \
+         'cat {x,a/.envrc}{,.a}{,.b}{,.c}{,.d}{,.e}{,.f}{,.g}'; do
+  check "guard: $c denied" '"deny"' "$(guard_bash "$c")"
+done
+for c in 'cat "{.env,x}"' "cat '{x,.env}'" 'cat \{.env,x\}' "grep -E '(a|b){2,3}' notes.txt" \
+         'cat {x,y}{,.a}{,.b}{,.c}{,.d}{,.e}{,.f}{,.g}/{z,w}'; do
+  check "guard: $c passes" '' "$(guard_bash "$c")"
+done
+
+awkprog=$(printf "awk '\n"; i=1; while [ $i -le 400 ]; do printf 'NR == %d { printf "%%s, %%s\\n", $1, $2 }\n' $i; i=$((i+1)); done; printf "' data.csv")
+TIMEFORMAT=%R; t=$( { time guard_bash "$awkprog" "$gd_env" >"$tmp/awk400.out"; } 2>&1 )
+check "guard: a 400-line inline awk program is fast (one tr, not \${x//…})" 'fast' "$(fast "$t" 0.5)"
+check "guard: a 400-line inline awk program passes" '' "$(cat "$tmp/awk400.out")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

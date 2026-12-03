@@ -158,9 +158,19 @@ st=$'\023'                   # stands for $(git rev-parse --show-toplevel) insid
 ic=$'\022'                   # marks an rg --iglob value (compared case-insensitively)
 qs=$'\024'                   # a space inside quotes (or escaped): it stays in its word
 qt=$'\025'                   # a tab inside quotes (or escaped)
+ob=$'\026'; cb=$'\027'; cm=$'\030'   # a { } or , inside quotes (or escaped): never a brace list
+phs=$'\024\025\026\027\030'  # all the quoted-text placeholders that a word can hold
+lb='{'; rb='}'
 
+# A word with its quoted-text placeholders turned back, in REPLY. A long word goes through one tr:
+# bash 3.2's ${x//…} is far too slow on a long string.
+unph() {
+  case "$1" in *["$phs"]*) ;; *) REPLY=$1; return 0 ;; esac
+  if [ ${#1} -gt 256 ]; then REPLY=$(printf '%s' "$1" | tr "$phs" ' \t{},'); return 0; fi
+  REPLY=${1//"$qs"/ }; REPLY=${REPLY//"$qt"/$'\t'}; REPLY=${REPLY//"$ob"/$lb}; REPLY=${REPLY//"$cb"/$rb}; REPLY=${REPLY//"$cm"/,}
+}
 
-globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=(); gci=0; CP_N=0; aq=()
+globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=(); gci=0; CP_N=0; CP_P=0; CP_W=; aq=()
 # A path argument that aims at a dotenv file. Literal checks happen now; globs are queued.
 check_one() {
   local a=$1
@@ -169,8 +179,10 @@ check_one() {
     *[\*\?\[]*) is_dotenv_glob "$a" && deny_glob "$a"; globs+=("$a") ;;
   esac
 }
-# A path argument: {a,b} lists recurse on every candidate, as the shell would expand them, but at most
-# 64 candidates for one word (CP_N, which check_word resets): past that, the word is checked as it is.
+# A path argument, as the tokenizer left it: a quoted { } or , is a placeholder, so only an unquoted
+# {a,b} list recurses on every candidate, as the shell would expand it. At most 64 candidates for one
+# word (CP_N, which check_word resets); past that, every brace item and every path segment of the whole
+# word (CP_W) is checked on its own, once, and each remaining candidate as it is.
 check_path() {
   local a=$1 pre rest items post cand
   case "$a" in
@@ -180,15 +192,31 @@ check_path() {
         local IFS=,; local cands=($items)
         for cand in ${cands[@]+"${cands[@]}"}; do CP_N=$((CP_N+1)); check_path "$pre$cand$post"; done
         return 0
-      fi ;;
+      fi
+      [ "$CP_P" = 1 ] || { CP_P=1; check_pieces "$CP_W"; } ;;
   esac
-  check_one "$a"
+  unph "$a"; check_one "$REPLY"
 }
-# One word of a command: the shell never brace-expands quoted text, so a word that held quoted spaces
-# or tabs (an inline awk or sed program) is checked as it is; any other word through check_path.
-check_word() {  # word, quoted (1 or empty)
-  CP_N=0
-  if [ "${2:-}" = 1 ]; then check_one "$1"; else check_path "$1"; fi
+# Past the cap: each brace item and each path segment of a word, by the dotenv-name check.
+check_pieces() {  # word, placeholders in it
+  local w p IFS='{},/'
+  local ps=($1)
+  IFS=$' \t\n'
+  unph "$1"; w=$REPLY
+  for p in ${ps[@]+"${ps[@]}"}; do
+    [ -n "$p" ] || continue
+    unph "$p"; p=$REPLY
+    is_dotenv "$p" && deny_dotenv "$w"
+    case "$p" in *[\*\?\[]*) is_dotenv_glob "$p" && deny_glob "$w" ;; esac
+  done
+}
+# One word of a command. The second argument is the word as the tokenizer left it, when it held quoted
+# text (aq): the word itself, or the value of an option in it, is a suffix of it of the same length.
+check_word() {  # word, raw word (or empty)
+  local r=${2:-$1}
+  [ ${#r} -gt ${#1} ] && r=${r:$(( ${#r} - ${#1} ))}
+  CP_N=0; CP_P=0; CP_W=$r
+  check_path "$r"
 }
 # Expand a glob the way the shell would. A glob in the directory part must be expanded in full,
 # with a cap on matches; otherwise only the last component is expanded, in the literal parent.
@@ -769,7 +797,7 @@ finish() {
 rescan() {  # command text
   local sc sub_out rw
   # One tr turns every placeholder back: bash 3.2's ${x//…} is far too slow on a long string.
-  sc=$(printf '%s' "$1" | tr '\001\002\003\004\005\006\007\010\016\024\025' ';&|()<>`\n \t')
+  sc=$(printf '%s' "$1" | tr '\001\002\003\004\005\006\007\010\016\024\025\026\027\030' ';&|()<>`\n \t{},')
   if [ "${SCAN_DEPTH:-0}" -ge 2 ]; then
     case "$sc" in *find-generic-password*|*store.ps1*|*secret-tool*lookup*|*secret-tool*search*) deny_store ;; esac
     for rw in $(printf '%s' "$sc" | tr "\"';&|()<>\`" '          '); do is_dotenv "$rw" && deny_dotenv "$rw"; done
@@ -791,7 +819,8 @@ scan() {
 # One linear awk pass over the whole command, quote-aware. A context stack tracks '..', "..",
 # $( ) (a new command context even inside "..."), backticks and $(( )). Inside quotes, operators
 # and newlines become inert placeholder bytes, so a quoted string stays one argument and never
-# starts a new segment; so do its spaces and tabs (\024, \025), so a quoted "my app" stays one word.
+# starts a new segment; so do its spaces and tabs (\024, \025), so a quoted "my app" stays one word,
+# and its { } and , (\026, \027, \030), so a quoted or escaped brace list never expands.
 # Outside quotes, ; & | ( ) backticks and newlines split the command into
 # one segment per line (redirections like 2>&1 and &> stay whole). Quotes are removed.
 # Heredoc bodies are dropped when every command that could receive them only stores or
@@ -800,7 +829,7 @@ segs=$(printf '%s\n' "$cmd" | awk -v q="'" '
 BEGIN {
   PH[";"] = "\001"; PH["&"] = "\002"; PH["|"] = "\003"; PH["("] = "\004"
   PH[")"] = "\005"; PH["<"] = "\006"; PH[">"] = "\007"; PH["`"] = "\010"
-  PH[" "] = "\024"; PH["\t"] = "\025"
+  PH[" "] = "\024"; PH["\t"] = "\025"; PH["{"] = "\026"; PH["}"] = "\027"; PH[","] = "\030"
   SAFE = " cat tee git gh wc sort head tail grep egrep fgrep rg base64 jq yq tr cut uniq column fold nl "
   SHELLS = " sh bash zsh dash ksh fish "
   sp = 1; stk[1] = "N"; nd_end = 0; bd_start = 0; bd_end = 0
@@ -971,7 +1000,7 @@ END {
 hx='[0-9a-f]'
 case "$segs" in
   *find-generic-password*|*dump-keychain*|*secret-tool*|*store.ps1*)
-    sw=$(printf '%s' "$segs" | tr '\024\025' ' \t')   # quoted spaces split words here, as they always did
+    sw=$(printf '%s' "$segs" | tr "$phs" ' \t{},')   # quoted spaces split words here, as they always did
     allw=($sw)
     fgp=0 dump=0 keel=0 wg=0 dflag=0 st=0 look=0 ps1=0 psh=0
     for a in ${allw[@]+"${allw[@]}"}; do
@@ -1010,10 +1039,10 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   while [ $j -lt $n ]; do
     w=${words[$j]}
     case "$w" in
-      '<') t=${words[$((j+1))]-}; t=${t//"$qs"/ }; j=$((j+2)); stdin_from "$t"; is_dotenv "$t" && redir=$t; continue ;;
+      '<') unph "${words[$((j+1))]-}"; t=$REPLY; j=$((j+2)); stdin_from "$t"; is_dotenv "$t" && redir=$t; continue ;;
       '<<'*) sin=1; ws+=("$w") ;;
       '<'\(*) ws+=("$w") ;;
-      '<'*) t=${w#<}; t=${t//"$qs"/ }; stdin_from "$t"; is_dotenv "$t" && redir=$t ;;
+      '<'*) unph "${w#<}"; t=$REPLY; stdin_from "$t"; is_dotenv "$t" && redir=$t ;;
       '>'*|'&>'*|[0-9]'>'*|[0-9][0-9]'>'*)
         r=${w#*>}; r=${r#>}; r=${r#|}
         [ -z "$r" ] && j=$((j+1)) ;;
@@ -1081,14 +1110,14 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   c=${ws[$i]##*/}
   args=("${ws[@]:$((i+1))}")
   nargs=${#args[@]}
-  # Readers and git look at their arguments as paths: give them back their quoted spaces and tabs, and
-  # note which ones held them (aq), since the shell never brace-expands quoted text.
+  # Readers and git look at their arguments as paths: give them back their quoted spaces, tabs, braces
+  # and commas, and keep each such word as the tokenizer left it (aq), for check_word's brace lists.
   aq=()
-  case "$seg" in *"$qs"*|*"$qt"*)
+  case "$seg" in *["$phs"]*)
     case "$readers git " in *" $c "*)
       k=0
       while [ $k -lt $nargs ]; do
-        case "${args[$k]}" in *"$qs"*|*"$qt"*) aq[$k]=1; args[$k]=${args[$k]//"$qs"/ }; args[$k]=${args[$k]//"$qt"/$'\t'} ;; esac
+        case "${args[$k]}" in *["$phs"]*) aq[$k]=${args[$k]}; unph "${args[$k]}"; args[$k]=$REPLY ;; esac
         k=$((k+1))
       done ;;
     esac ;;
