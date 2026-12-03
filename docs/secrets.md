@@ -256,7 +256,12 @@ It matches well-known key formats: Anthropic, OpenAI, GitHub, AWS, Slack, Stripe
 
 CI runs the secrets tests on macOS, Linux and Windows, against each OS's real store, and runs the hook tests on all three (on Windows, `tests/secrets.test.sh` runs them). The suites run under a UTF-8 locale. Some parts can't run in CI because they need a person: the dialogs, the hidden prompt, and Ctrl-C during `run` on Windows.
 
-<!-- MANUAL-CHECK --> The hidden terminal prompt, the macOS password dialog and the Windows password dialog were checked by hand on <DATE>.
+Checked by hand on 2026-12-03 (macOS):
+- the hidden terminal prompt
+- the macOS password dialog, which opened in front of other windows
+- the paste guard, in a real Claude Code session
+
+The Windows password dialog and Ctrl-C during `run` on Windows haven't been checked by hand yet.
 
 ## Planned
 
