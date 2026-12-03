@@ -8,6 +8,12 @@
         ]
       },
       {
+        "matcher": "Bash|Read|Grep",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/secrets-guard.sh\"" }
+        ]
+      },
+      {
         "matcher": "Agent|Task",
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/track.sh\"" }
@@ -32,6 +38,13 @@
       {
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/track.sh\"" }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/secrets-paste.sh\"" }
         ]
       }
     ],

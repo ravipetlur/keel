@@ -83,6 +83,7 @@ If the session has no Artifact tool (for example, Claude Code not signed in to c
 | `gates.tsv` | Skips and suppressions added, each needing a reason |
 | `evidence/` | Proof that the change works |
 | `events.jsonl` | Everything the `track` hook saw, one event per line ([details](tracking.md)) |
+| `.keel/secrets` | Names of the secrets the project needs, with optional notes. Committed, never values ([details](secrets.md)). |
 | `.work/learnings.md` | Lessons across all tasks |
 
 Next: [Hooks](hooks.md).

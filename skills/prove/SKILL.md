@@ -27,6 +27,8 @@ Show the behavior from the brief's done check, on the surface where it lives:
 
 If you could not reach the real surface, say exactly what you verified instead and mark the result as unverified. Never present a mock or a unit test as a live check.
 
+If the surface needs secrets, start it with keel-secret run -- <cmd>.
+
 ## 3. Self-review the diff
 
 Read the full diff as the next maintainer would:

@@ -54,12 +54,22 @@ stateDiagram-v2
 
 The full design (event types, the fields the tracker stores, the claim rules, what happens when things go wrong, and how to turn it down) is in [How keel tracks agent work](docs/tracking.md).
 
+## Secrets
+
+keel keeps a project's API keys and tokens in your OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service). The agent runs commands with `keel-secret run -- <cmd>`: values go into that command's environment and are masked in its output, so they are kept out of the model's context. Two hooks catch the common accidents, pasting a key into the chat and reading `.env`. It's meant for accidents, not a hijacked agent. See [Secrets](docs/secrets.md).
+
+```bash
+keel-secret set STRIPE_SECRET_KEY    # hidden prompt, or a password dialog
+keel-secret run -- npm test          # output masked
+```
+
 ## Docs
 
 - [Quickstart](docs/quickstart.md). Install, first task, and how to steer it.
 - [How it works](docs/how-it-works.md). Sizes, roles, phases, the tracker, what it asks about, and the files it keeps.
 - [Hooks](docs/hooks.md). What gets blocked, flagged, or required.
 - [How keel tracks agent work](docs/tracking.md). Events, leases, push and pull assignment, and keeping the tracker in step.
+- [Secrets](docs/secrets.md). Keeping keys out of the model: commands, the guard hooks, and their limits.
 - [Debugging](docs/debugging.md). The eight-step protocol and its variants.
 - [Customize](docs/customize.md). Where things live and how to change them.
 - [Principles](skills/keel/PRINCIPLES.md). The ten rules underneath it all.

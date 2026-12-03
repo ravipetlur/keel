@@ -1,0 +1,10 @@
+# Keep LF line endings on every platform (scripts break with CRLF), even with core.autocrlf=true.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Test fake for kdialog --password TEXT --title keel. KEEL_FAKE_DIALOG: value:TEXT | cancel | headless.
+set -u
+store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
+mkdir -p "$store"
+printf '%s\n' "${LC_ALL-unset}" > "$store/dialog-locale"   # the locale keel ran the dialog in
+[ "${1:-}" = "--password" ] && printf '%s' "${2:-}" > "$store/dialog-text"
+echo "call kdialog" >> "$store/dialog-calls"
+m="${KEEL_FAKE_DIALOG:-cancel}"
+case "$m" in
+  value:*) printf '%s\n' "${m#value:}" ;;
+  cancel) exit 1 ;;
+  *) echo "kdialog: cannot connect to X server" >&2; exit 1 ;;
+esac

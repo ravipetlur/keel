@@ -25,7 +25,7 @@ If this session is not running on Opus 5.5, say so in the sizing line and ask th
 
 Apply each improvement, or reject it with a one-line reason, then send the revised plan back. Build starts only on **Approved**. After two rounds without approval, take the open points to the user. Record each round in the plan's `Counsel` section, ending in the line `Counsel verdict: approved (round N)`.
 
-**Builder brief.** Give each `sonnet` subagent the unit, its check, the approved plan, the files it may touch, and principles 1, 3 and 7. On a tracked task, the brief carries the line `keel-unit: <tracker task id>` (for example `keel-unit: m3-t02`), and the builder ends its report with the same line. That's how keel's hooks tie the builder's work to its card. It returns the diff summary and the check's real output. Its "done" is a claim (principle 6): you read the diff, re-run the check, and either commit it or send it back with what to fix.
+**Builder brief.** Give each `sonnet` subagent the unit, its check, the approved plan, the files it may touch, and principles 1, 3 and 7. If the project has .keel/secrets, include the rules in ../secrets/SKILL.md: run anything that needs a secret with keel-secret run --, and never ask for, print or write a secret value. On a tracked task, the brief carries the line `keel-unit: <tracker task id>` (for example `keel-unit: m3-t02`), and the builder ends its report with the same line. That's how keel's hooks tie the builder's work to its card. It returns the diff summary and the check's real output. Its "done" is a claim (principle 6): you read the diff, re-run the check, and either commit it or send it back with what to fix.
 
 ## 1. Size it
 
@@ -75,6 +75,7 @@ There is no separate build skill. Build like this:
 - When a test is cheap and local, the builder writes the failing test first.
 - Units that touch the same files go to one builder in order. Run builders in parallel only on units with no files in common.
 - Run long builds and test suites in the background and keep working while they run.
+- Commands that need credentials run through keel-secret run -- (see ../secrets/SKILL.md).
 - Any check that fails and whose cause is not obvious within a few minutes sends you into `../debug/SKILL.md`. You investigate; the fix goes back to a builder as a unit. Do not guess-and-retry.
 - If the build shows the plan was wrong, revise the plan and run it past counsel again before continuing.
 

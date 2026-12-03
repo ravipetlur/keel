@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Test fake for zenity --entry. KEEL_FAKE_DIALOG: value:TEXT | cancel | timeout | headless
+# (headless = what real zenity does without a display: Gtk-WARNING on stderr, exit 1, like Cancel).
+# Logs the --text prompt.
+set -u
+store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
+mkdir -p "$store"
+printf '%s\n' "${LC_ALL-unset}" > "$store/dialog-locale"   # the locale keel ran the dialog in
+hide=0
+for a in "$@"; do
+  case "$a" in
+    --text=*) printf '%s' "${a#--text=}" > "$store/dialog-text" ;;
+    --hide-text) hide=1 ;;
+  esac
+done
+echo "call zenity hide=$hide" >> "$store/dialog-calls"
+m="${KEEL_FAKE_DIALOG:-cancel}"
+case "$m" in
+  value:*) printf '%s\n' "${m#value:}" ;;
+  cancel) exit 1 ;;
+  timeout) exit 5 ;;
+  *) echo "(zenity:1): Gtk-WARNING **: cannot open display: " >&2; exit 1 ;;
+esac

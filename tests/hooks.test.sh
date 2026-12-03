@@ -2,10 +2,30 @@
 # Runs each keel hook against sample payloads and checks the decision.
 # Usage: tests/hooks.test.sh
 set -uo pipefail
+# Run under a UTF-8 locale by default, as macOS terminals and CI runners do, so byte handling that only
+# works in the C locale fails here first. KEEL_TEST_LOCALE picks another locale (for example C).
+if [ -n "${KEEL_TEST_LOCALE:-}" ]; then _tloc=$KEEL_TEST_LOCALE
+else
+  _tlocs=$(locale -a 2>/dev/null; true)
+  _tloc=$(printf '%s\n' "$_tlocs" | grep -i -x -e 'en_US\.UTF-8' -e 'en_US\.utf8' | head -n 1)
+  [ -n "$_tloc" ] || _tloc=$(printf '%s\n' "$_tlocs" | grep -i -x -e 'C\.UTF-8' -e 'C\.utf8' | head -n 1)
+  case "$_tloc:$(uname -s)" in :MINGW*|:MSYS*) _tloc=en_US.UTF-8 ;; esac   # Cygwin knows every locale name
+fi
+if [ -n "$_tloc" ]; then export LC_ALL="$_tloc" LANG="$_tloc"; echo "locale: $_tloc"
+else echo "locale: no UTF-8 locale found; running in the caller's locale"; fi
 HOOKS="$(cd "$(dirname "$0")/../hooks" && pwd)"
-pass=0; fail=0
+pass=0; fail=0; skipped=0
+
+# Portable to Git Bash: POSIX-only checks are skipped visibly, never dropped.
+win=0
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1; export MSYS=winsymlinks:nativestrict ;; esac
+skipwhy=
+skip_begin() { skipwhy="$1"; }   # every check until skip_end is counted as skipped
+skip_end() { skipwhy=; }
+skip_line() { skipped=$((skipped+1)); printf 'skip %s (%s)\n' "$1" "$skipwhy"; }
 
 check() { # name, expected substring ("" = no output), actual
+  if [ -n "$skipwhy" ]; then skip_line "$1"; return 0; fi
   if { [ -z "$2" ] && [ -z "$3" ]; } || { [ -n "$2" ] && printf '%s' "$3" | grep -q -- "$2"; }; then
     pass=$((pass+1))
   else
@@ -13,7 +33,8 @@ check() { # name, expected substring ("" = no output), actual
   fi
 }
 
-bash_payload() { jq -cn --arg c "$1" '{tool_name:"Bash",tool_input:{command:$c}}'; }
+# The command goes in on stdin: Linux caps a single argument at 128 KB.
+bash_payload() { printf '%s' "$1" | jq -Rsc '{tool_name:"Bash",tool_input:{command:.}}'; }
 careful() { bash_payload "$1" | "$HOOKS/careful.sh"; }
 
 # careful.sh
@@ -45,6 +66,10 @@ check "unparseable payload"      '"ask"'  "$(printf 'not json' | "$HOOKS/careful
 # gate-guard.sh and evidence-stop.sh need a git repo with an open keel task
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/keel-test.XXXXXX") && [ -d "$tmp" ] || { echo "cannot create a temp dir; set TMPDIR to a writable path" >&2; exit 1; }
 trap 'rm -rf "$tmp"' EXIT
+# Can this machine make real symlinks? (Windows needs Developer Mode or admin.)
+symok=1
+ln -s "$HOOKS" "$tmp/.symprobe" 2>/dev/null; [ -L "$tmp/.symprobe" ] || symok=0
+skip_if_nosym() { [ "$symok" = 1 ] || skip_begin "symlinks unavailable here"; return 0; }
 git -C "$tmp" init -q
 printf 'it("a", () => {})\n' > "$tmp/a.test.ts"
 git -C "$tmp" add . && git -C "$tmp" -c user.email=t@t -c user.name=t commit -qm init
@@ -233,17 +258,31 @@ check "track: tag outside the brief is ignored" '1'     "$(ev '"type":"agent.ret
 outside="$tmp/outside"; mkdir -p "$outside"; : > "$outside/rc"
 mkdir -p "$tr_repo/.work/t3"; printf 't3\n' > "$tr_repo/.work/current"
 printf -- '---\nsize: M\nphase: build\n---\n# goal\n' > "$tr_repo/.work/t3/task.md"
-ln -s "$outside/rc" "$tr_repo/.work/t3/events.jsonl"
+skip_if_nosym
+[ "$symok" = 1 ] && ln -s "$outside/rc" "$tr_repo/.work/t3/events.jsonl"
 trk SessionStart '{"source":"startup"}' >/dev/null; trk PostToolUse '{"tool_name":"Bash","tool_input":{"command":"ls"}}'
 check "track: symlinked log not followed" ''              "$(cat "$outside/rc")"
-rm "$tr_repo/.work/t3/events.jsonl"; ln -s "$outside" "$tr_repo/.work/t3/.track"
+rm -f "$tr_repo/.work/t3/events.jsonl"; [ "$symok" = 1 ] && ln -s "$outside" "$tr_repo/.work/t3/.track"
 trk PostToolUse '{"tool_name":"Bash","tool_input":{"command":"ls"}}'
 check "track: symlinked state dir not followed" ''        "$(ls "$outside" | grep -v '^rc$')"
+skip_end
 printf '../../outside\n' > "$tr_repo/.work/current"
 check "track: path in the slug refused" ''               "$(trk SessionStart '{"source":"startup"}'; ls "$outside" | grep -v '^rc$')"
-printf 't1\n' > "$tmp/.work/current"; rm -f "$tmp/.work/t1/gates.tsv"; ln -s "$outside/rc" "$tmp/.work/t1/gates.tsv"
+skip_if_nosym
+printf 't1\n' > "$tmp/.work/current"; rm -f "$tmp/.work/t1/gates.tsv"; [ "$symok" = 1 ] && ln -s "$outside/rc" "$tmp/.work/t1/gates.tsv"
 printf 'it.skip("b", () => {})\n' > "$tmp/a.test.ts"; edit "$tmp/a.test.ts" >/dev/null
 check "gate: symlinked gates.tsv not followed" ''         "$(cat "$outside/rc")"
+skip_end
 
-printf '\n%d passed, %d failed\n' "$pass" "$fail"
+# secrets-guard.sh and secrets-paste.sh have their own suite, which tests/secrets.test.sh also runs on
+# Windows. Its results count here.
+"$BASH" "$(dirname "$0")/secrets-hooks.test.sh" | tee "$tmp/secrets-hooks.out"
+sh_sum=$(tail -n 1 "$tmp/secrets-hooks.out")
+case "$sh_sum" in
+  *" passed, "*" failed, "*" skipped")
+    set -- $sh_sum; pass=$((pass+$1)); fail=$((fail+$3)); skipped=$((skipped+$5)) ;;
+  *) fail=$((fail+1)); echo "FAIL secrets-hooks.test.sh did not finish" ;;
+esac
+
+printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]
