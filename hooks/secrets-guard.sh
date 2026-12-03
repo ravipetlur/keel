@@ -442,13 +442,30 @@ sub_root() {  # root → rr
   top=$(g -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.; return 0; }
   if [ -e "$top$probe" ]; then rr=$top$sfx; else rr=$top; fi
 }
+# The top level of the repository that holds folder $1, in TOP (empty in none): the nearest folder at or
+# above it with a .git entry, found the way git and rg find it but with no process per folder. Git
+# itself is asked when GIT_DIR, GIT_WORK_TREE or GIT_CEILING_DIRECTORIES changes how it finds one.
+repo_top() {  # folder → TOP
+  local x=$1 up
+  if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_CEILING_DIRECTORIES:-}" ]; then
+    TOP=$(g -C "$x" rev-parse --show-toplevel 2>/dev/null) || TOP=
+    return 0
+  fi
+  while :; do
+    [ -e "$x/.git" ] && { TOP=$x; return 0; }
+    up=${x%/*}; [ -n "$up" ] || up=/
+    [ "$up" = "$x" ] && break
+    x=$up
+  done
+  TOP=
+}
 # Which of these paths does git ignore? Paths come one per line as find printed them (from cwd, or
 # absolute); a folder ends in "/". IGN gets the ignored ones, as given. Paths go to git NUL-separated
 # (-z), so git never quotes a name (non-ASCII ones included). One call asks cwd's repository. When a path
 # lies outside it (a sibling repo, a submodule, a repo inside a folder that isn't one), each path is asked
 # of its own repository instead, one call per repository, and a path in none is not ignored.
 ignored_of() {  # paths → IGN; called with nocasematch off, so names compare byte for byte
-  local list=$1 out rc p a d top oi=$IFS tab=$'\t' dcache=$'\n' k j n
+  local list=$1 out rc p a d top oi=$IFS tab=$'\t' dcache=$'\n' k j n x iset tdir
   local -a gtop=() gabs=() gorig=()
   IGN=
   while [ "${list%"$nl"}" != "$list" ]; do list=${list%"$nl"}; done   # no empty path for git
@@ -462,7 +479,7 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
     d=${a%/}; d=${d%/*}; [ -n "$d" ] || d=/
     case "$dcache" in
       *"$nl$d$tab"*) top=${dcache#*"$nl$d$tab"}; top=${top%%"$nl"*} ;;
-      *) top=$(g -C "$d" rev-parse --show-toplevel 2>/dev/null) || top=; dcache="$dcache$d$tab$top$nl" ;;
+      *) repo_top "$d"; top=$TOP; dcache="$dcache$d$tab$top$nl" ;;
     esac
     [ -n "$top" ] || continue
     j=0; n=${#gtop[@]}
@@ -470,16 +487,37 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
     [ $j -lt $n ] || { gtop[$j]=$top; gabs[$j]=; gorig[$j]=; }
     gabs[$j]="${gabs[$j]}$a$nl"; gorig[$j]="${gorig[$j]}$p$nl"
   done
+  [ ${#gtop[@]} -gt 0 ] || { IFS=$oi; return 0; }
+  # The repositories are asked at the same time, 16 at most, each into a file of its own; git's answers
+  # are the absolute paths it was given, so one set (iset) holds them all. Without a temp folder, one
+  # at a time.
+  iset=$nl; tdir=$(mktemp -d "${TMPDIR:-/tmp}/keel-ign.XXXXXX" 2>/dev/null) || tdir=
   j=0
   while [ $j -lt ${#gtop[@]} ]; do
-    out=$(printf '%s' "${gabs[$j]}" | tr '\n' '\0' | g -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')
-    if [ -n "$out" ]; then
-      set -- ${gorig[$j]}; k=0
-      for a in ${gabs[$j]}; do
-        k=$((k+1))
-        case "$nl$out$nl" in *"$nl$a$nl"*) eval "IGN=\"\$IGN\$nl\${$k}\"" ;; esac
-      done
+    if [ -n "$tdir" ]; then
+      { printf '%s\0' ${gabs[$j]} | g -C "${gtop[$j]}" check-ignore -z --stdin >"$tdir/$j" 2>/dev/null; } &
+      [ $(( (j + 1) % 16 )) -eq 0 ] && wait
+    else
+      iset="$iset$(printf '%s\0' ${gabs[$j]} | g -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')$nl"
     fi
+    j=$((j+1))
+  done
+  if [ -n "$tdir" ]; then
+    wait
+    j=0
+    while [ $j -lt ${#gtop[@]} ]; do
+      while IFS= read -r -d '' x; do iset="$iset$x$nl"; done < "$tdir/$j"
+      j=$((j+1))
+    done
+    rm -rf -- "$tdir"
+  fi
+  j=0
+  while [ $j -lt ${#gtop[@]} ]; do
+    set -- ${gorig[$j]}; k=0
+    for a in ${gabs[$j]}; do
+      k=$((k+1))
+      case "$iset" in *"$nl$a$nl"*) eval "IGN=\"\$IGN\$nl\${$k}\"" ;; esac
+    done
     j=$((j+1))
   done
   IFS=$oi

@@ -1113,5 +1113,33 @@ TIMEFORMAT=%R; t=$( { time guard_bash "$awkprog" "$gd_env" >"$tmp/awk400.out"; }
 check "guard: a 400-line inline awk program is fast (one tr, not \${x//…})" 'fast' "$(fast "$t" 0.5)"
 check "guard: a 400-line inline awk program passes" '' "$(cat "$tmp/awk400.out")"
 
+# Follow-up 2, NB5: in a folder that isn't a repository, each repository top is found by walking up to
+# its .git (no git per folder), and the repositories are asked at the same time
+ws40="$tmp/ws40"; i=1
+while [ $i -le 40 ]; do
+  mkdir -p "$ws40/r$i/src"; git -C "$ws40/r$i" init -q
+  printf '.env\n' > "$ws40/r$i/.gitignore"; printf 'A=1\n' > "$ws40/r$i/.env"; printf 'x\n' > "$ws40/r$i/src/a.txt"
+  i=$((i+1))
+done
+mkdir -p "$tmp/tdx"
+TIMEFORMAT=%R; t=$( { time TMPDIR="$tmp/tdx" guard_bash 'rg --hidden KEY' "$ws40" >"$tmp/ws40.out"; } 2>&1 )
+check "guard: rg --hidden KEY over 40 repos with ignored dotenvs is fast" 'fast' "$(fast "$t" 0.3)"
+check "guard: rg --hidden KEY over 40 repos with ignored dotenvs passes" '' "$(cat "$tmp/ws40.out")"
+check "guard: the parallel ignore check leaves no temp folder" '' "$(ls -A "$tmp/tdx")"
+rm "$ws40/r23/.gitignore"
+check "guard: one of 40 repos without the ignore rule is denied" '"deny"' "$(TMPDIR="$tmp/tdx" guard_bash 'rg --hidden KEY' "$ws40")"
+check "guard: ...and the deny names that repo's dotenv" 'r23/.env' "$(TMPDIR="$tmp/tdx" guard_bash 'rg --hidden KEY' "$ws40" | grep -o 'r23/\.env')"
+check "guard: ...the same without a temp folder (one repo at a time)" '"deny"' "$(TMPDIR="$tmp/nonexistent" guard_bash 'rg --hidden KEY' "$ws40")"
+check "guard: ...the same with GIT_CEILING_DIRECTORIES set (git finds the repos)" '"deny"' "$(GIT_CEILING_DIRECTORIES="$tmp/nowhere" guard_bash 'rg --hidden KEY' "$ws40")"
+printf '.env\n' > "$ws40/r23/.gitignore"
+check "guard: 40 ignored repos pass without a temp folder" '' "$(TMPDIR="$tmp/nonexistent" guard_bash 'rg --hidden KEY' "$ws40")"
+check "guard: 40 ignored repos pass with GIT_CEILING_DIRECTORIES set" '' "$(GIT_CEILING_DIRECTORIES="$tmp/nowhere" guard_bash 'rg --hidden KEY' "$ws40")"
+# a repository inside another one answers for its own files: the outer ignore rule doesn't cover them
+mkdir -p "$ws40/r5/inner"; git -C "$ws40/r5/inner" init -q; printf 'B=2\n' > "$ws40/r5/inner/.env"; printf 'inner/\n' >> "$ws40/r5/.gitignore"
+check "guard: a nested repo's own unignored dotenv is denied" '"deny"' "$(guard_bash 'rg --hidden KEY' "$ws40")"
+printf '.env\n' > "$ws40/r5/inner/.gitignore"
+check "guard: a nested repo's own ignored dotenv passes" '' "$(guard_bash 'rg --hidden KEY' "$ws40")"
+check "guard: the parallel ignore check still leaves no temp folder" '' "$(ls -A "$tmp/tdx")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]
