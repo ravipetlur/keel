@@ -499,17 +499,37 @@ sub_root() {  # root → rr
   top=$(g -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.; return 0; }
   if [ -e "$top$probe" ]; then rr=$top$sfx; else rr=$top; fi
 }
+# An absolute folder path with its . and .. parts resolved by name and doubled slashes folded, in NP
+# (C:/x/../y is C:/y on Git Bash). A relative path is left as it is.
+norm_dir() {  # folder → NP
+  local p=$1 pre s n=0 IFS=/
+  local -a parts out
+  case "$p" in */.|*/..|*/./*|*/../*|*//*) ;; *) NP=$p; return 0 ;; esac
+  case "$p" in /*) pre=/; p=${p#/} ;; ?:/*) pre=${p%%/*}/; p=${p#*/} ;; *) NP=$p; return 0 ;; esac
+  parts=($p)
+  for s in ${parts[@]+"${parts[@]}"}; do
+    case "$s" in
+      ''|.) ;;
+      ..) [ $n -gt 0 ] && n=$((n-1)) ;;
+      *) out[$n]=$s; n=$((n+1)) ;;
+    esac
+  done
+  if [ $n -gt 0 ]; then NP="$pre${out[*]:0:$n}"; else NP=$pre; fi
+}
 # The top level of the repository that holds folder $1, in TOP (empty in none): the nearest folder at or
-# above it with a .git entry, found the way git and rg find it but with no process per folder. Git
-# itself is asked when GIT_DIR, GIT_WORK_TREE or GIT_CEILING_DIRECTORIES changes how it finds one.
+# above it with a .git entry, found the way git and rg find it but with no process per folder. .. is
+# resolved first, so ../sib is never asked of the folder it was reached from. At the root the entry is
+# /.git (on MSYS, //.git would be a UNC path). Git itself is asked when GIT_DIR, GIT_WORK_TREE or
+# GIT_CEILING_DIRECTORIES changes how it finds one.
 repo_top() {  # folder → TOP
-  local x=$1 up
+  local x up
   if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_CEILING_DIRECTORIES:-}" ]; then
-    TOP=$(g -C "$x" rev-parse --show-toplevel 2>/dev/null) || TOP=
+    TOP=$(g -C "$1" rev-parse --show-toplevel 2>/dev/null) || TOP=
     return 0
   fi
+  norm_dir "$1"; x=$NP
   while :; do
-    [ -e "$x/.git" ] && { TOP=$x; return 0; }
+    case "$x" in */) [ -e "${x}.git" ] ;; *) [ -e "$x/.git" ] ;; esac && { TOP=$x; return 0; }
     up=${x%/*}; [ -n "$up" ] || up=/
     [ "$up" = "$x" ] && break
     x=$up

@@ -1222,5 +1222,14 @@ check "guard: ...and the ignored dotenvs pass" '' "$gp_out"
 skip_end
 check "guard: SIGPIPE ignored, 40 repos in no repository: no stderr" '' "$( (trap '' PIPE; guard_bash 'rg --hidden KEY' "$ws40" 2>&1 >/dev/null) )"
 
+# Closing commit: repo_top resolves .. by name before it walks up, so ../sib is never asked of the repo
+# the search started in. Here P ignores *.env; b is a repo inside it, and sib a plain folder beside b.
+pp="$tmp/pp"; mkdir -p "$pp/w/b" "$pp/w/sib/sub"; git -C "$pp" init -q; git -C "$pp/w/b" init -q
+printf '*.env\n' > "$pp/.gitignore"; printf 'A=1\n' > "$pp/w/sib/sub/app.env"
+check "guard: ../sib under an outer repo that ignores it passes" '' "$(guard_bash 'rg --hidden KEY ../sib' "$pp/w/b")"
+check "guard: ../sib/sub too" '' "$(guard_bash 'rg --hidden KEY ../sib/sub' "$pp/w/b")"
+rm "$pp/.gitignore"
+check "guard: ../sib once the outer repo doesn't ignore it is denied" '"deny"' "$(guard_bash 'rg --hidden KEY ../sib' "$pp/w/b")"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]
