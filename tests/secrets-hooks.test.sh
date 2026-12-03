@@ -82,26 +82,6 @@ printf '#!/bin/sh\nexit 2\n' > "$gd_badrg/rg"; chmod +x "$gd_fake/rg" "$gd_badrg
 fake_rg=0   # CI runners differ in their rg (if any): CI uses the fake, as does KEEL_TEST_FAKE_RG=1
 if [ -n "${KEEL_TEST_FAKE_RG:-}" ] || [ -n "${CI:-}" ] || ! command -v rg >/dev/null 2>&1; then PATH="$gd_fake:$PATH"; fake_rg=1; fi
 
-# Windows-only diagnostic (no checks, never fails, changes no counts): shows in the CI log why the hooks
-# print nothing under Git Bash. Payloads are synthetic; the key is built at run time and filtered from the trace.
-if [ "$win" = 1 ]; then
-  echo "=== windows hook diagnostic ==="
-  { bash --version | head -1; jq --version; awk --version 2>&1 | head -1; command -v jq awk git rg; uname -a; } 2>&1 || true
-  _dg_pay=$(jq -cn --arg d "$(wpath "$gd_off")" '{tool_name:"Bash",tool_input:{command:"cat .env"},cwd:$d}' 2>&1) || true
-  _dg_key="sk-""ant-""api03-$(printf '%30s' '' | tr ' ' a)"
-  _dg_ppay=$(jq -cn --arg p "here: $_dg_key" '{hook_event_name:"UserPromptSubmit",prompt:$p}' 2>&1) || true
-  for _dg_h in secrets-guard secrets-paste; do
-    if [ "$_dg_h" = secrets-guard ]; then _dg_in=$_dg_pay; else _dg_in=$_dg_ppay; fi
-    echo "--- $_dg_h.sh (bash -x) ---"
-    _dg_out=$(printf '%s' "$_dg_in" | bash -x "$HOOKS/$_dg_h.sh" 2>"$tmp/dg-err"); _dg_rc=$?
-    echo "stdout: ${_dg_out:-<empty>}" | grep -vF -- "$_dg_key" || true
-    echo "exit code: $_dg_rc"
-    echo "stderr (last 80 lines, key lines dropped):"
-    tail -n 80 "$tmp/dg-err" 2>&1 | grep -vF -- "$_dg_key" || true
-  done
-  echo "=== end diagnostic ==="
-fi
-
 check "guard: Read .env"               '"deny"' "$(guard_read '.env')"
 check "guard: Read app/.env.local"     '"deny"' "$(guard_read 'app/.env.local')"
 check "guard: Read prod.env"           '"deny"' "$(guard_read 'prod.env')"
