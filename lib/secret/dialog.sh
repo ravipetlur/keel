@@ -42,7 +42,8 @@ APPLESCRIPT
     -128) return 12 ;;
     -1712) return 13 ;;
     -1713) return 11 ;;
-    -600|-1743|-10822|-54) return 10 ;;
+    # the sandbox stops StandardAdditions from loading, so display dialog doesn't compile
+    -600|-1743|-10822|-54|-2740|-2741) return 10 ;;
     *) return 11 ;;
   esac
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Test fake for macOS osascript (script on stdin, prompt text as the argument after "-").
-# KEEL_FAKE_DIALOG: value:TEXT | cancel | sandbox | timeout | headless. Logs the prompt text.
+# KEEL_FAKE_DIALOG: value:TEXT | cancel | sandbox | timeout | headless | nocompile. Logs the prompt text.
 set -u
 store="${KEEL_FAKE_STORE:?KEEL_FAKE_STORE not set}"
 mkdir -p "$store"
@@ -15,5 +15,6 @@ case "$m" in
   timeout) echo "execution error: gave up (-1712)" >&2; exit 1 ;;
   headless) echo "execution error: No user interaction allowed. (-1713)" >&2; exit 1 ;;
   sandbox) echo "execution error: Not authorized to send Apple events to System Events. (-1743)" >&2; exit 1 ;;
+  nocompile) echo "31:37: syntax error: Expected end of line but found identifier. (-2741)" >&2; exit 1 ;;
   *) echo "execution error: weird (-1)" >&2; exit 1 ;;
 esac
