@@ -1067,5 +1067,19 @@ for c in 'env -C /tmp ls' 'env -u HOME ls' 'env -iS "npm test"' 'env FOO=1 npm t
 done
 check "guard: env -u NAME alone still prints the environment" '"ask"' "$(guard_bash 'env -u HOME' "$gd_on")"
 
+
+# Follow-up 2, NB1: an inline awk or sed program is one quoted word; the shell never brace-expands quoted
+# text, so neither does the guard, and an unquoted word expands to at most 64 candidates
+awkprog=$(printf "awk '\n"; i=1; while [ $i -le 20 ]; do printf 'NR == %d { printf "%%s, %%s\\n", $1, $2 }\n' $i; i=$((i+1)); done; printf "' data.csv")
+TIMEFORMAT=%R; t=$( { time guard_bash "$awkprog" "$gd_env" >"$tmp/awk20.out"; } 2>&1 )
+check "guard: a 20-line inline awk program is fast" 'fast' "$(fast "$t" 0.5)"
+check "guard: a 20-line inline awk program passes" '' "$(cat "$tmp/awk20.out")"
+braces="cat $(i=0; while [ $i -lt 14 ]; do printf '{a,b}'; i=$((i+1)); done).txt"
+TIMEFORMAT=%R; t=$( { time guard_bash "$braces" "$gd_env" >"$tmp/br14.out"; } 2>&1 )
+check "guard: 14 unquoted brace lists stay fast (capped)" 'fast' "$(fast "$t" 0.5)"
+check "guard: awk '{ print \$1 }' .env still denied" '"deny"' "$(guard_bash "awk '{ print \$1 }' .env")"
+check "guard: cat {.env,x} unquoted still denied"     '"deny"' "$(guard_bash 'cat {.env,x}')"
+check "guard: cat {x,y,.env.local} still denied"      '"deny"' "$(guard_bash 'cat {x,y,.env.local}')"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]

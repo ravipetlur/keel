@@ -160,7 +160,7 @@ qs=$'\024'                   # a space inside quotes (or escaped): it stays in i
 qt=$'\025'                   # a tab inside quotes (or escaped)
 
 
-globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=(); gci=0
+globs=(); excl=(); excld=(); incl=(); rglobs=(); tnames=(); tnots=(); tadd=(); gci=0; CP_N=0; aq=()
 # A path argument that aims at a dotenv file. Literal checks happen now; globs are queued.
 check_one() {
   local a=$1
@@ -169,15 +169,26 @@ check_one() {
     *[\*\?\[]*) is_dotenv_glob "$a" && deny_glob "$a"; globs+=("$a") ;;
   esac
 }
-check_path() {  # {a,b} lists recurse on every candidate
+# A path argument: {a,b} lists recurse on every candidate, as the shell would expand them, but at most
+# 64 candidates for one word (CP_N, which check_word resets): past that, the word is checked as it is.
+check_path() {
   local a=$1 pre rest items post cand
   case "$a" in
     *\{*,*\}*)
-      pre=${a%%\{*}; rest=${a#*\{}; items=${rest%%\}*}; post=${rest#*\}}
-      local IFS=,; local cands=($items)
-      for cand in ${cands[@]+"${cands[@]}"}; do check_path "$pre$cand$post"; done ;;
-    *) check_one "$a" ;;
+      if [ "$CP_N" -lt 64 ]; then
+        pre=${a%%\{*}; rest=${a#*\{}; items=${rest%%\}*}; post=${rest#*\}}
+        local IFS=,; local cands=($items)
+        for cand in ${cands[@]+"${cands[@]}"}; do CP_N=$((CP_N+1)); check_path "$pre$cand$post"; done
+        return 0
+      fi ;;
   esac
+  check_one "$a"
+}
+# One word of a command: the shell never brace-expands quoted text, so a word that held quoted spaces
+# or tabs (an inline awk or sed program) is checked as it is; any other word through check_path.
+check_word() {  # word, quoted (1 or empty)
+  CP_N=0
+  if [ "${2:-}" = 1 ]; then check_one "$1"; else check_path "$1"; fi
 }
 # Expand a glob the way the shell would. A glob in the directory part must be expanded in full,
 # with a cap on matches; otherwise only the last component is expanded, in the literal parent.
@@ -1071,10 +1082,16 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
   c=${ws[$i]##*/}
   args=("${ws[@]:$((i+1))}")
   nargs=${#args[@]}
-  # Readers and git look at their arguments as paths: give them back their quoted spaces and tabs.
+  # Readers and git look at their arguments as paths: give them back their quoted spaces and tabs, and
+  # note which ones held them (aq), since the shell never brace-expands quoted text.
+  aq=()
   case "$seg" in *"$qs"*|*"$qt"*)
     case "$readers git " in *" $c "*)
-      k=0; while [ $k -lt $nargs ]; do args[$k]=${args[$k]//"$qs"/ }; args[$k]=${args[$k]//"$qt"/$'\t'}; k=$((k+1)); done ;;
+      k=0
+      while [ $k -lt $nargs ]; do
+        case "${args[$k]}" in *"$qs"*|*"$qt"*) aq[$k]=1; args[$k]=${args[$k]//"$qs"/ }; args[$k]=${args[$k]//"$qt"/$'\t'} ;; esac
+        k=$((k+1))
+      done ;;
     esac ;;
   esac
 
@@ -1098,10 +1115,12 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
       if [ $quiet -eq 0 ]; then
         pat_given=0; nextis=""; valopt=""; globs=(); excl=(); excld=(); incl=(); pat_arg=""; uncertain=0; rec=0; deref=0; paths=()
         ucount=0; hid=0; noign=0; gci=0; rquiet=0; ddash=0; rglobs=(); tnames=(); tnots=(); tadd=()
-        for a in ${args[@]+"${args[@]}"}; do
+        ai=0
+        while [ $ai -lt $nargs ]; do
+          a=${args[$ai]}; aqa=${aq[$ai]:-}; ai=$((ai+1))
           case "$nextis" in
             pat) nextis=""; pat_arg=$a; continue ;;
-            file) nextis=""; exists_dotenv "$a"; check_path "$a"; continue ;;
+            file) nextis=""; exists_dotenv "$a"; check_word "$a" "$aqa"; continue ;;
             val) nextis=""
                  case "$valopt" in -g|--glob|--iglob|--include|--exclude|--exclude-dir) ;; *) exists_dotenv "$a" ;; esac
                  vcheck "$valopt" "$a"; continue ;;
@@ -1114,7 +1133,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
               pat_next) pat_given=1; nextis=pat; continue ;;
               pat) pat_given=1; continue ;;
               file_next) pat_given=1; nextis=file; continue ;;
-              file_att) pat_given=1; check_path "$kval"; continue ;;
+              file_att) pat_given=1; check_word "$kval" "$aqa"; continue ;;
               val) nextis=val; valopt=$vopt; continue ;;
               opt) [ -n "$kopt" ] && vcheck "$kopt" "$kval"; continue ;;
               arg) if [ $pat_given -eq 0 ]; then pat_given=1; pat_arg=$a; continue; fi
@@ -1123,7 +1142,7 @@ for seg in ${segarr[@]+"${segarr[@]}"}; do
           else
             case "$a" in -*=*) a=${a#*=} ;; -*) continue ;; esac
           fi
-          [ -n "$a" ] && check_path "$a"
+          [ -n "$a" ] && check_word "$a" "$aqa"
         done
         [ -n "$pat_arg" ] && [ $uncertain -eq 1 ] && exists_dotenv "$pat_arg"
         for a in ${globs[@]+"${globs[@]}"}; do expand_glob "$a"; done
