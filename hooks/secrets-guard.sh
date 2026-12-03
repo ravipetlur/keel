@@ -502,24 +502,35 @@ sub_root() {  # root → rr
   top=$(g -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || { rr=.; return 0; }
   if [ -e "$top$probe" ]; then rr=$top$sfx; else rr=$top; fi
 }
-# The top level of the repository that holds folder $1, in TOP (empty in none), and the folder's own
-# physical path in PHYS: symlinks and .. resolved by the system (cd -P), as it opens the files, so
-# link/../sib is the sib beside the link's target. Git Bash prints it in C:/ form, for git.exe. A folder
-# that can't be entered gets no top, so its paths count as not ignored (fail closed). The top is the
-# nearest folder at or above with a .git entry, the way git and rg find it; at the root the entry is
-# /.git (on MSYS, //.git would be a UNC path). Git itself is asked when GIT_DIR, GIT_WORK_TREE or
-# GIT_CEILING_DIRECTORIES changes how it finds one.
-repo_top() {  # folder → TOP, PHYS
-  local x up
-  PHYS=$(CDPATH= cd -P -- "$1" 2>/dev/null && pwd $pwdf) || PHYS=
+# The top level of the repository that holds folder $1, in TOP (empty in none); the folder's own
+# physical path in PHYS; and the folder relative to TOP in RELD ("" at the top, else ending in /).
+# Physical: symlinks and .. resolved by the system (cd -P), as it opens the files, so link/../sib is the
+# sib beside the link's target. Git Bash prints it in C:/ form. A folder that can't be entered gets no
+# top, so its paths count as not ignored (fail closed). The top is the nearest folder at or above with a
+# .git entry, the way git and rg find it; at the root the entry is /.git (on MSYS, //.git would be a UNC
+# path). Git itself is asked when GIT_DIR, GIT_WORK_TREE or GIT_CEILING_DIRECTORIES changes how it finds
+# one, and then it gives RELD too (--show-prefix), whatever form its top is in.
+repo_top() {  # folder → TOP, PHYS, RELD
+  local x up out
+  RELD=
+  PHYS=$(CDPATH= cd -P -- "$1" 2>/dev/null && { pwd $pwdf 2>/dev/null || pwd -P; }) || PHYS=
   [ -n "$PHYS" ] || { TOP=; return 0; }
   if [ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_CEILING_DIRECTORIES:-}" ]; then
-    TOP=$(g -C "$PHYS" rev-parse --show-toplevel 2>/dev/null) || TOP=
+    out=$(g -C "$PHYS" rev-parse --show-toplevel --show-prefix 2>/dev/null) || { TOP=; return 0; }
+    out=${out//$'\r'/}
+    TOP=${out%%"$nl"*}
+    case "$out" in *"$nl"*) RELD=${out#*"$nl"} ;; esac
     return 0
   fi
   x=$PHYS
   while :; do
-    case "$x" in */) [ -e "${x}.git" ] ;; *) [ -e "$x/.git" ] ;; esac && { TOP=$x; return 0; }
+    if case "$x" in */) [ -e "${x}.git" ] ;; *) [ -e "$x/.git" ] ;; esac; then
+      TOP=$x
+      if [ "$PHYS" != "$x" ]; then
+        case "$x" in */) RELD=${PHYS#"$x"}/ ;; *) RELD=${PHYS#"$x"/}/ ;; esac
+      fi
+      return 0
+    fi
     up=${x%/*}; [ -n "$up" ] || up=/
     [ "$up" = "$x" ] && break
     x=$up
@@ -528,14 +539,17 @@ repo_top() {  # folder → TOP, PHYS
 }
 # Which of these paths does git ignore? Paths come one per line as find printed them (from cwd, or
 # absolute); a folder ends in "/". IGN gets the ignored ones, as given. Paths go to git NUL-separated
-# (-z), so git never quotes a name (non-ASCII ones included). One call asks cwd's repository, unless a
-# path holds a .. part: git folds those by name, and past a symlink that is another folder. When that
-# call can't answer for every path (one outside cwd's repository: a sibling repo, a submodule, a repo
-# inside a folder that isn't one), each path is asked of its own repository instead, by its physical
-# path, one call per repository, and a path in none is not ignored.
+# (-z), so git never quotes a name (non-ASCII ones included). One call asks cwd's repository, with the
+# paths relative to cwd, unless a path is absolute or holds a .. part (git folds those by name, and past
+# a symlink that is another folder). When that call can't answer for every path (one outside cwd's
+# repository: a sibling repo, a submodule, a repo inside a folder that isn't one), each path is asked of
+# its own repository instead, one call per repository, and a path in none is not ignored. Each
+# repository gets its paths relative to its top: an absolute path's form (C:/, /c/, a short 8.3 name)
+# would have to match git's own, and on Windows it didn't. Its answers stay its own: another
+# repository's .env is the same relative path.
 ignored_of() {  # paths → IGN; called with nocasematch off, so names compare byte for byte
-  local list=$1 out rc p a d b top pd e oi=$IFS tab=$'\t' dcache=$'\n' k j n x iset tdir
-  local -a gtop=() gabs=() gorig=()
+  local list=$1 out rc p a d b top rd e oi=$IFS tab=$'\t' dcache=$'\n' k j n x tdir
+  local -a gtop=() grel=() gorig=() gset=()
   IGN=
   while [ "${list%"$nl"}" != "$list" ]; do list=${list%"$nl"}; done   # no empty path for git
   [ -n "$list" ] || return 0
@@ -543,7 +557,7 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
   # repository), and where SIGPIPE is ignored the writer would report the broken pipe. When cwd is in
   # no repository, git isn't asked at all.
   IFS=$nl
-  case "$nl$list" in *"$nl../"*|*/../*) TOP= ;; *) repo_top "$cwd" ;; esac
+  case "$nl$list" in *"$nl../"*|*/../*|*"$nl/"*|*"$nl"?:/*) TOP= ;; *) repo_top "$cwd" ;; esac
   if [ -n "$TOP" ]; then
     out=$(printf '%s\0' $list 2>/dev/null | g -C "$cwd" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n'); rc=$?
     if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then IGN=$out; IFS=$oi; return 0; fi
@@ -553,29 +567,27 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
     case "$p" in /*|?:/*) a=$p ;; *) a=$cwd/$p ;; esac
     b=${a%/}; d=${b%/*}; [ -n "$d" ] || d=/
     b=${b##*/}; case "$a" in */) b=$b/ ;; esac
-    case "$dcache" in       # per folder: its top, a tab, its physical path
-      *"$nl$d$tab"*) e=${dcache#*"$nl$d$tab"}; e=${e%%"$nl"*}; top=${e%%"$tab"*}; pd=${e#*"$tab"} ;;
-      *) repo_top "$d"; top=$TOP; pd=$PHYS; dcache="$dcache$d$tab$top$tab$pd$nl" ;;
+    case "$dcache" in       # per folder: its top, a tab, the folder relative to that top
+      *"$nl$d$tab"*) e=${dcache#*"$nl$d$tab"}; e=${e%%"$nl"*}; top=${e%%"$tab"*}; rd=${e#*"$tab"} ;;
+      *) repo_top "$d"; top=$TOP; rd=$RELD; dcache="$dcache$d$tab$top$tab$rd$nl" ;;
     esac
     [ -n "$top" ] || continue
-    case "$pd" in */) a=$pd$b ;; *) a=$pd/$b ;; esac      # git gets the physical path
     j=0; n=${#gtop[@]}
     while [ $j -lt $n ] && [ "${gtop[$j]}" != "$top" ]; do j=$((j+1)); done
-    [ $j -lt $n ] || { gtop[$j]=$top; gabs[$j]=; gorig[$j]=; }
-    gabs[$j]="${gabs[$j]}$a$nl"; gorig[$j]="${gorig[$j]}$p$nl"
+    [ $j -lt $n ] || { gtop[$j]=$top; grel[$j]=; gorig[$j]=; }
+    grel[$j]="${grel[$j]}$rd$b$nl"; gorig[$j]="${gorig[$j]}$p$nl"
   done
   [ ${#gtop[@]} -gt 0 ] || { IFS=$oi; return 0; }
-  # The repositories are asked at the same time, 16 at most, each into a file of its own; git's answers
-  # are the absolute paths it was given, so one set (iset) holds them all. Without a temp folder, one
-  # at a time.
-  iset=$nl; tdir=$(mktemp -d "${TMPDIR:-/tmp}/keel-ign.XXXXXX" 2>/dev/null) || tdir=
+  # The repositories are asked at the same time, 16 at most, each into a file of its own; without a
+  # temp folder, one at a time. gset holds each repository's answers.
+  tdir=$(mktemp -d "${TMPDIR:-/tmp}/keel-ign.XXXXXX" 2>/dev/null) || tdir=
   j=0
   while [ $j -lt ${#gtop[@]} ]; do
     if [ -n "$tdir" ]; then
-      { printf '%s\0' ${gabs[$j]} 2>/dev/null | g -C "${gtop[$j]}" check-ignore -z --stdin >"$tdir/$j" 2>/dev/null; } &
+      { printf '%s\0' ${grel[$j]} 2>/dev/null | g -C "${gtop[$j]}" check-ignore -z --stdin >"$tdir/$j" 2>/dev/null; } &
       [ $(( (j + 1) % 16 )) -eq 0 ] && wait
     else
-      iset="$iset$(printf '%s\0' ${gabs[$j]} 2>/dev/null | g -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')$nl"
+      gset[$j]="$nl$(printf '%s\0' ${grel[$j]} 2>/dev/null | g -C "${gtop[$j]}" check-ignore -z --stdin 2>/dev/null | tr '\0' '\n')$nl"
     fi
     j=$((j+1))
   done
@@ -583,7 +595,8 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
     wait
     j=0
     while [ $j -lt ${#gtop[@]} ]; do
-      while IFS= read -r -d '' x; do iset="$iset$x$nl"; done < "$tdir/$j"
+      gset[$j]=$nl
+      while IFS= read -r -d '' x; do gset[$j]="${gset[$j]}$x$nl"; done < "$tdir/$j"
       j=$((j+1))
     done
     rm -rf -- "$tdir"
@@ -591,9 +604,9 @@ ignored_of() {  # paths → IGN; called with nocasematch off, so names compare b
   j=0
   while [ $j -lt ${#gtop[@]} ]; do
     set -- ${gorig[$j]}; k=0
-    for a in ${gabs[$j]}; do
+    for a in ${grel[$j]}; do
       k=$((k+1))
-      case "$iset" in *"$nl$a$nl"*) eval "IGN=\"\$IGN\$nl\${$k}\"" ;; esac
+      case "${gset[$j]}" in *"$nl$a$nl"*) eval "IGN=\"\$IGN\$nl\${$k}\"" ;; esac
     done
     j=$((j+1))
   done

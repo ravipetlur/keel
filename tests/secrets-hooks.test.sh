@@ -1234,5 +1234,39 @@ printf '*.env\n' > "$lk/O/.gitignore"; rm "$lk/C/.gitignore"
 check "guard: link/../sib in a repo that ignores it passes" '' "$(guard_bash 'rg --hidden KEY link/../sib' "$lk/C")"
 skip_end
 
+# Windows multi-repo (CI run 7): each repository's check-ignore gets paths relative to its top, which don't
+# depend on the path form. The fake git acts like git.exe did there: an absolute path on check-ignore
+# --stdin is never reported as ignored; everything else goes to the real git.
+realgit=$(command -v git); absgit="$tmp/absgit"; mkdir -p "$absgit"
+cat > "$absgit/git" <<EOF
+#!/usr/bin/env bash
+ci=0; si=0
+for a in "\$@"; do case "\$a" in check-ignore) ci=1 ;; --stdin) si=1 ;; esac; done
+if [ \$ci = 1 ] && [ \$si = 1 ]; then
+  ps=(); abs=0
+  while IFS= read -r -d '' p; do ps+=("\$p"); case "\$p" in /*|?:/*) abs=1 ;; esac; done
+  [ \$abs = 1 ] && exit 1
+  [ \${#ps[@]} -gt 0 ] || exit 1
+  printf '%s\0' "\${ps[@]}" | "$realgit" "\$@"; exit \$?
+fi
+exec "$realgit" "\$@"
+EOF
+chmod +x "$absgit/git"
+wr="$tmp/wr"; mkdir -p "$wr/ws/repo/sub/dir" "$wr/a" "$wr/b"
+git -C "$wr/ws/repo" init -q; git -C "$wr/a" init -q; git -C "$wr/b" init -q
+printf '.env\n/sub/dir/app.env\n' > "$wr/ws/repo/.gitignore"; printf 'A=1\n' > "$wr/ws/repo/.env"; printf 'A=1\n' > "$wr/ws/repo/sub/dir/app.env"
+printf '.env\n' > "$wr/b/.gitignore"; printf 'A=1\n' > "$wr/b/.env"
+check "guard: the fake git ignores no absolute path" '' "$(cd "$wr/ws/repo" && printf '%s\0' "$wr/ws/repo/.env" | PATH="$absgit:$PATH" git check-ignore -z --stdin)"
+check "guard: the fake git answers a relative path" '.env' "$(cd "$wr/ws/repo" && printf '%s\0' .env | PATH="$absgit:$PATH" git check-ignore -z --stdin | tr '\0' '\n')"
+check "guard: relative to the top: a non-git workspace's repo, top-anchored rule" '' "$(PATH="$absgit:$PATH" guard_bash 'rg --hidden KEY' "$wr/ws")"
+check "guard: relative to the top: a sibling repo through ../" '' "$(PATH="$absgit:$PATH" guard_bash 'rg --hidden KEY ../b' "$wr/a")"
+check "guard: relative to the top: a sibling repo by absolute path" '' "$(PATH="$absgit:$PATH" guard_bash "rg --hidden KEY $(wpath "$wr/b")" "$wr/a")"
+check "guard: relative to the top, with GIT_CEILING_DIRECTORIES set" '' "$(GIT_CEILING_DIRECTORIES="$tmp/nowhere" PATH="$absgit:$PATH" guard_bash 'rg --hidden KEY' "$wr/ws")"
+# answers stay per repository: r1 ignores its .env, r2 doesn't, and both are .env relative to their top
+w2="$tmp/w2"; mkdir -p "$w2/r1" "$w2/r2"; git -C "$w2/r1" init -q; git -C "$w2/r2" init -q
+printf '.env\n' > "$w2/r1/.gitignore"; printf 'A=1\n' > "$w2/r1/.env"; printf 'A=1\n' > "$w2/r2/.env"
+check "guard: one repo's ignore rule doesn't cover another's .env" 'r2/.env' "$(guard_bash 'rg --hidden KEY' "$w2" | grep -o 'r2/\.env')"
+check "guard: ...the same through the fake git" 'r2/.env' "$(PATH="$absgit:$PATH" guard_bash 'rg --hidden KEY' "$w2" | grep -o 'r2/\.env')"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 [ "$fail" -eq 0 ]
