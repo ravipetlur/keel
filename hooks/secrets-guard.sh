@@ -184,13 +184,13 @@ long_takes() {  # word, names that take an operand, names that don't
 # Move i (in ws, of n words) from a wrapper to the word after its own options. Options that take an
 # operand (letters in sh, long names in lo; ln lists the long names that don't) skip it too: in the same
 # word (-uroot, --user=root) or the next (-u root, --user root, --us root). In a cluster (-Eu root) the
-# first such letter takes the rest of the word, or the next word. After the options, and after --,
-# timeout's DURATION and chrt's priority are skipped when they look like one (pos): a number for chrt,
-# a number with an optional s, m, h or d for timeout. nice's legacy -10, --10 and -+10 are clusters
-# with no operand letter. Letters are compared case-sensitively: sudo's -u and -U take an operand, -H
-# doesn't.
+# first such letter takes the rest of the word, or the next word. After the options, and after --, the
+# positional (pos) is skipped: timeout's DURATION always (a word that isn't one makes timeout fail before
+# it runs anything), chrt's priority only when it is a number. nice's legacy -10, --10 and -+10 are
+# clusters with no operand letter. Letters are compared case-sensitively: sudo's -u and -U take an
+# operand, -H doesn't.
 wrap_opts() {  # wrapper
-  local w sh lo ln pos= ch rest d
+  local w sh lo ln pos= ch rest
   case "$1" in
     sudo)    sh=aCcDghpRrTtUu
              lo=' --auth-type --close-from --login-class --chdir --group --host --prompt --chroot --role --type --command-timeout --other-user --user '
@@ -220,13 +220,9 @@ wrap_opts() {  # wrapper
     esac
   done
   if [ -n "$pos" ] && [ $i -lt $n ]; then
-    w=${ws[$i]}; d=$w
-    [ "$pos" = dur ] && d=${w%[smhd]}
-    case "$d" in
-      ''|*[!0-9.]*|*.*.*) ;;
-      *[0-9]*) [ "$pos" = num ] && case "$d" in *.*) d= ;; esac
-               [ -n "$d" ] && i=$((i+1)) ;;
-    esac
+    if [ "$pos" = dur ]; then i=$((i+1))
+    else case "${ws[$i]}" in ''|*[!0-9]*) ;; *) i=$((i+1)) ;; esac
+    fi
   fi
   shopt -s nocasematch
 }
