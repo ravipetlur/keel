@@ -212,7 +212,7 @@ The guard and the paste hook are string matching, like [`careful`](hooks.md#care
 | Not caught: an interpreter reads the file | `python -c "open('.env').read()"` |
 | Not caught: a pipeline reads it | `find . -name '.env*' \| xargs cat` |
 | Not caught: a shell loop reads it | `while read l; do …; done < .env` |
-| Not caught: the name is built or changed first | `cd sub && cat .e*`, a word of more than 64 brace combinations that splits the name across lists (`.e{n,…}v…`), or a symlink to a dotenv under another name |
+| Not caught: the name is built or changed first | `cd sub && cat .e*`; a brace pattern with more than 64 combinations, which is checked piece by piece, so a name spelled only by joining items of several lists (`.e{n,…}{v,…}…`) gets past; or a symlink to a dotenv under another name |
 | Not caught: search options that follow links or come from config | `rg -L`, or options set in a `RIPGREP_CONFIG_PATH` file |
 | Not caught: commands nested more than two shells deep, `env -S` escape sequences, and `env` options the guard doesn't model | `bash -c "bash -c \"bash -c '…'\""` is checked only for a dotenv-like name or a keychain read, which quoting or a glob can hide; `env -S 'cat\_.env'`; `env -a x cat .env` |
 | Not caught: a search deeper than 4 levels, or inside `node_modules`, `.git`, `vendor` or `.venv` below the folder searched | `grep -r` of a tree with a dotenv five folders down |
