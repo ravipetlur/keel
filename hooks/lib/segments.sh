@@ -64,18 +64,38 @@ function flush() {
 
 # cmd_words <segment>: sets WA (the words), WI (the index of the command word, past environment assignments
 # and wrappers such as sudo and env), W0 (the command word) and WR (its arguments, each led by a space).
-# Returns 1 for `command -v`, a lookup.
+# A wrapper's short options are walked letter by letter: the first letter that takes a value (sudo: u g C D h p
+# r t U T; env: u C S; others: u g) ends the walk, and its value is the rest of the bundle, else the next word.
+# WCD is 1 when a wrapper changes directory (-C, -D, --chdir or an abbreviation of it); WS is the string given
+# to env -S. Returns 1 for `command -v`, a lookup.
 cmd_words() {
-  local i=0 n w wrap=0
-  set -f; WA=($1); set +f; n=${#WA[@]}
+  local i=0 n w wrap=0 wn="" vals letters p ch val
+  set -f; WA=($1); set +f; n=${#WA[@]}; WCD=0; WS=""
   while [ "$i" -lt "$n" ]; do
     w=${WA[i]}
     case $w in
       [A-Za-z_]*=*|'!'|'{'|if|then|else|elif|do|while|until) ;;
-      sudo|env|time|exec|nohup|nice|builtin) wrap=1 ;;
-      command) wrap=1; case ${WA[i+1]:-} in -v|-V) return 1 ;; esac ;;
-      -u|-g|-C|-D|--chdir) [ "$wrap" = 1 ] && i=$((i+1)) ;;
-      -*) [ "$wrap" = 1 ] || break ;;
+      sudo|env|time|exec|nohup|nice|builtin) wrap=1; wn=$w ;;
+      command) wrap=1; wn=$w; case ${WA[i+1]:-} in -v|-V) return 1 ;; esac ;;
+      --split-string=*) [ "$wrap" = 1 ] || break; WS=${w#*=} ;;
+      --split-string) [ "$wrap" = 1 ] || break; WS=${WA[i+1]:-}; i=$((i+1)) ;;
+      --ch*=*) [ "$wrap" = 1 ] || break; WCD=1 ;;
+      --ch*) [ "$wrap" = 1 ] || break; WCD=1; i=$((i+1)) ;;
+      --*) [ "$wrap" = 1 ] || break ;;
+      -?*)
+        [ "$wrap" = 1 ] || break
+        case $wn in sudo) vals=ugCDhprtUT ;; env) vals=uCS ;; *) vals=ug ;; esac
+        letters=${w#-}; p=0
+        while [ "$p" -lt "${#letters}" ]; do
+          ch=${letters:p:1}
+          case $vals in *"$ch"*)
+            [ "$ch" = C ] || [ "$ch" = D ] && WCD=1
+            if [ $((p+1)) -lt "${#letters}" ]; then val=${letters:p+1}; else val=${WA[i+1]:-}; i=$((i+1)); fi
+            [ "$ch" = S ] && WS=$val
+            break ;;
+          esac
+          p=$((p+1))
+        done ;;
       *) break ;;
     esac
     i=$((i+1))
@@ -134,7 +154,7 @@ shell_script() {   # shell_script <index of the first word after the shell>
 
 WALK_DEEP=0; SHELL_OPAQUE=0
 walk_segments() {
-  local -a todo=("$1"); local qi=0 seg head body hd=$'\004' ph=$'\003' k t seenv str
+  local -a todo=("$1"); local qi=0 seg head body hd=$'\004' ph=$'\003' k str
   WALK_DEEP=0; SHELL_OPAQUE=0
   while [ "$qi" -lt "${#todo[@]}" ]; do
     if [ "$qi" -ge 8 ]; then WALK_DEEP=1; return 0; fi
@@ -156,21 +176,11 @@ walk_segments() {
       fi
       case $W0 in source|.) SHELL_OPAQUE=1 ;; esac
       # env -S 'cmd args' runs the string as a command line.
-      seenv=0
-      for ((k=0; k<${#WA[@]}; k++)); do
-        t=${WA[k]}; str=""
-        case $t in
-          env|*/env) seenv=1 ;;
-          -S) [ "$seenv" = 1 ] && str=${WA[k+1]:-} ;;
-          --split-string=*) [ "$seenv" = 1 ] && str=${t#*=} ;;
-          -S?*) [ "$seenv" = 1 ] && str=${t#-S} ;;
-        esac
-        str=${str//"$ph"/ }
-        [[ $str == *[![:space:]]* ]] && todo+=("$str")
-      done
+      str=${WS//"$ph"/ }
+      [[ $str == *[![:space:]]* ]] && todo+=("$str")
       # A shell behind a wrapper (timeout 10 bash -c '...', timeout 10 ssh host '...'): its -c string or remote
       # command is read; any other script source is opaque.
-      for ((k=WI; k<${#WA[@]}; k++)); do
+      for ((k=0; k<${#WA[@]}; k++)); do
         shell_name "${WA[k]}"
         case $SH_NAME in ''|eval) continue ;; esac
         shell_script $((k+1))

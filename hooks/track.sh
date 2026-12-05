@@ -234,13 +234,14 @@ load_segments() { . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/segments.
 # submit_segment is called by walk_segments for each command of a line. A segment whose keelctl is exactly
 # $KC and whose first argument is submit passes the owner gate; the first refusal stops the walk.
 submit_segment() {
-  local i n=${#WA[@]} ki=-1 t unit="" reason
+  local i n=${#WA[@]} ki=-1 t unit="" reason v
   case ${W0##*/} in cd|pushd|popd) SUB_CD=1 ;; esac
-  for ((i=0; i<WI; i++)); do case ${WA[i]} in -C*|-D*|--chdir*) SUB_CD=1 ;; esac; done
+  [ "$WCD" = 1 ] && SUB_CD=1   # a wrapper's -C, -D or --chdir
   for ((i=0; i<n; i++)); do [ "${WA[i]##*/}" = keelctl ] && { ki=$i; break; }; done
   [ "$ki" -ge 0 ] || return 0
   if [ "${WA[ki]}" = "$KC" ]; then   # a verb computed when the command runs cannot be read
-    case ${WA[ki+1]:-} in *'$'*|*'`'*)
+    v=${WA[ki+1]:-}; [ -n "$v" ] || [ "$ki" -ne "$WI" ] || v='$'   # no verb after the command word
+    case $v in *'$'*|*'`'*|*'{'*)
       SUB_REASON="[keel track] The keelctl verb is computed when the command runs, so the owner gate cannot read it. Write the verb plainly: $KC submit .work/<slug>/units/<unit>.yaml."
       return 1 ;;
     esac
@@ -268,7 +269,6 @@ pre_bash() { # every keelctl submit in the command passes the same owner gate as
   cmd=$(field '.tool_input.command')
   cs=$(printf '%s' "$cmd" | tr -d "'\"\\\\\$")   # without quotes, backslashes or $, as the reader sees it
   case $cs in *keelctl*) ;; *) return 0 ;; esac
-  case $cs in *submit*) ;; *) return 0 ;; esac
   armed || return 0
   if ! load_segments; then
     deny "[keel track] hooks/lib/segments.sh is missing, so the owner gate cannot read this command. Reinstall the keel plugin."; return 0

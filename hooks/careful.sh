@@ -40,14 +40,16 @@ fi
 # splitter (lib/segments.sh) also reads what a shell is given: bash -c '...', ssh, and a heredoc fed to one.
 # Wrappers do not hide the command: git and keelctl are found wherever they sit in a segment.
 cs=$(printf '%s' "$c" | tr -d "'\"\\\\\$")   # the line without quotes, backslashes or $: git pu''sh is a push
-case $cs in *push*|*keelctl*) need_scan=1 ;; *) need_scan=0 ;; esac
+need_scan=0
+case $cs in *push*|*keelctl*) need_scan=1 ;; esac
+case $c in *git*) case $c in *'$('*|*'`'*|*'${'*) need_scan=1 ;; esac ;; esac   # a computed git subcommand
 lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/segments.sh"
 # shellcheck source=lib/segments.sh
 if ! . "$lib" 2>/dev/null; then
   decide deny "[keel careful] hooks/lib/segments.sh is missing, so commands cannot be safety-checked. Reinstall the keel plugin."
 fi
 
-bare_keelctl=0; push_force=0; push_force_main=0; delete_main=0
+bare_keelctl=0; push_force=0; push_force_main=0; delete_main=0; git_computed=0
 KC=/usr/local/bin/keelctl
 
 # careful_segment reads the words of one segment (set by walk_segments). Flags are matched case-sensitively:
@@ -74,8 +76,15 @@ careful_segment() {
       *) break ;;
     esac
   done
-  if [ "${b[k]:-}" != push ]; then   # a subcommand computed at run time ($'pu''sh') on a line that says push is read as a push
-    case ${b[k]:-} in *'$'*|*'`'*) case $cs in *push*) ;; *) return 0 ;; esac ;; *) return 0 ;; esac
+  if [ "${b[k]:-}" != push ]; then
+    # A subcommand computed when the command runs cannot be checked: ask, and when the line says push read the
+    # rest as a push. Empty counts only for git as the command word (a backtick ends the segment after it).
+    case ${b[k]:-} in
+      *'$'*|*'`'*|*'{'*) git_computed=1 ;;
+      '') [ "$gi" -eq "$WI" ] && git_computed=1 ;;
+    esac
+    [ "$git_computed" = 1 ] && case $cs in *push*) ;; *) return 0 ;; esac
+    [ "$git_computed" = 1 ] || return 0
   fi
   # Read the push's arguments one by one. Options: a short bundle (-fu, -qd) forces with f and deletes with d,
   # and takes the next word as a value when it ends in o; a long option may be abbreviated to a unique prefix
@@ -154,6 +163,7 @@ fi
 
 reasons=()
 [ "$push_force" = 1 ]                                     && reasons+=("force-push rewrites remote history")
+[ "$git_computed" = 1 ]                                  && reasons+=("the git subcommand is computed when the command runs, so it cannot be checked")
 has "git$sp+reset$sp+--hard"                              && reasons+=("git reset --hard discards uncommitted work")
 has "git$sp+clean$sp+-[a-z]*f"                            && reasons+=("git clean deletes untracked files")
 printf '%s' "$cmd" | grep -Eq -- "git[[:space:]]+branch[[:space:]]+(.*[[:space:]])?(-D|--delete[[:space:]]+--force|-d[[:space:]]+-f)" \
