@@ -228,51 +228,82 @@ manifest_id() { # manifest path as typed, repo root as the caller's cwd sees it:
     | sed -E "s/[[:space:]]+#.*\$//; s/[\"']//g; s/[[:space:]]+\$//" | grep -E '^[A-Za-z0-9_.-]+$'
 }
 
-pre_bash() { # a keelctl submit passes the same owner gate as an Agent dispatch
-  case "$(field '.tool_input.command')" in *"$KC submit"*) ;; *) return 0 ;; esac
-  armed || return 0
-  local cmd before rest path pfx rl unit="" reason
-  cmd=$(field '.tool_input.command'); before=${cmd%%"$KC submit"*}; rest=${cmd#*"$KC submit"}
-  if ! printf '%s' "$before" | grep -Eq '(^|[^A-Za-z0-9_./-])(cd|pushd)[[:space:]]'; then
-    path=$(printf '%s\n' "$rest" | sed -nE "1s/^[[:space:]]+(\"[^\"]+\"|'[^']+'|[^[:space:];&|<>\"']+).*/\1/p")
-    path=${path#[\"\']}; path=${path%[\"\']}
-    pfx=$(git -C "$cwd" rev-parse --show-prefix 2>/dev/null); pfx=${pfx%/}
-    rl=$cwd; [ -z "$pfx" ] || rl=${cwd%"/$pfx"}
-    unit=$(manifest_id "$path" "$rl")
+# The shared command reader (lib/segments.sh), loaded only when a keelctl command needs it.
+load_segments() { . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/segments.sh" 2>/dev/null; }
+
+# submit_segment is called by walk_segments for each command of a line. A segment whose keelctl is exactly
+# $KC and whose first argument is submit passes the owner gate; the first refusal stops the walk.
+submit_segment() {
+  local i n=${#WA[@]} ki=-1 t unit="" reason
+  case $W0 in cd|pushd) SUB_CD=1 ;; esac
+  for ((i=0; i<n; i++)); do [ "${WA[i]##*/}" = keelctl ] && { ki=$i; break; }; done
+  [ "$ki" -ge 0 ] && [ "${WA[ki+1]:-}" = submit ] || return 0
+  if [ "${WA[ki]}" != "$KC" ]; then
+    SUB_REASON="[keel track] A keelctl found through PATH or a relative path can lie about enrollment: submit with $KC exactly, by a plain path from the repo root."
+    return 1
   fi
+  [ "$SUB_CD" = 1 ] || unit=$(manifest_id "${WA[ki+2]:-}" "$SUB_ROOT")
   if [ -z "$unit" ]; then
-    reason="[keel track] The unit id of this submit cannot be read, so the owner gate cannot check it. Submit by a plain path from the repo root: $KC submit .work/<slug>/units/<unit>.yaml, with no variable, substitution, cd or symlink in the path and the manifest a regular file with an id: line."
-    deny "$reason"; return 0
+    SUB_REASON="[keel track] The unit id of this submit cannot be read, so the owner gate cannot check it. Submit by a plain path from the repo root: $KC submit .work/<slug>/units/<unit>.yaml, with no variable, substitution, cd or symlink in the path and the manifest a regular file with an id: line."
+    return 1
   fi
   if ! since_dispatch "$unit" unit.assigned; then
     emit dispatch.refused "$unit"
-    reason="[keel track] $unit has no owner recorded in the tracker since its last dispatch, so this submit is refused. Record the owner first: one ArtifactData update to tasks/$unit setting assignee {session: \"$sess\", agent: \"builder\", model}, assignedBy, a new assignedAt, leaseUntil and attempt (track skill, section 4). Then submit again. If the tracker already shows this owner, the hook could not see the write: tell the user, and set KEEL_TRACK_GATE=off to turn the gate off."
-    deny "$reason"
+    SUB_REASON="[keel track] $unit has no owner recorded in the tracker since its last dispatch, so this submit is refused. Record the owner first: one ArtifactData update to tasks/$unit setting assignee {session: \"$sess\", agent: \"builder\", model}, assignedBy, a new assignedAt, leaseUntil and attempt (track skill, section 4). Then submit again. If the tracker already shows this owner, the hook could not see the write: tell the user, and set KEEL_TRACK_GATE=off to turn the gate off."
+    return 1
   fi
+  return 0
+}
+
+pre_bash() { # every keelctl submit in the command passes the same owner gate as an Agent dispatch
+  local cmd pfx
+  cmd=$(field '.tool_input.command')
+  case $cmd in *keelctl*submit*) ;; *) return 0 ;; esac
+  armed || return 0
+  if ! load_segments; then
+    deny "[keel track] hooks/lib/segments.sh is missing, so the owner gate cannot read this command. Reinstall the keel plugin."; return 0
+  fi
+  pfx=$(git -C "$cwd" rev-parse --show-prefix 2>/dev/null); pfx=${pfx%/}
+  SUB_ROOT=$cwd; [ -z "$pfx" ] || SUB_ROOT=${cwd%"/$pfx"}
+  SUB_CD=0; SUB_REASON=""
+  walk_segments "$cmd" submit_segment
+  [ "$SHELL_OPAQUE" = 1 ] && [ -z "$SUB_REASON" ] && SUB_REASON="[keel track] This command runs a shell whose script the hook cannot read, and it mentions a keelctl submit, so the owner gate cannot check it. Submit by a plain path from the repo root: $KC submit .work/<slug>/units/<unit>.yaml, run directly, not through a pipe, here-string or other shell."
+  [ "$WALK_DEEP" = 1 ] && [ -z "$SUB_REASON" ] && SUB_REASON="[keel track] This command nests shells too deeply for the owner gate to read it. Submit by a plain path from the repo root: $KC submit .work/<slug>/units/<unit>.yaml."
+  [ -z "$SUB_REASON" ] || deny "$SUB_REASON"
+  return 0
 }
 
 keelctl_post() { # what keelctl printed: an admitted submit, a status poll, an accepted run
-  local cmd out line run sha unit re
+  local cmd out line run sha unit re segs seg i verb
   cmd=$(field '.tool_input.command')
-  case $cmd in *"$KC "*) ;; *) return 0 ;; esac
+  case $cmd in *keelctl*) ;; *) return 0 ;; esac
   out=$(field '.tool_response | if type == "object" then .stdout else empty end')
   [ -n "$out" ] || return 0
+  load_segments || return 0
+  # Only a command that is exactly one keelctl call (environment assignments allowed) vouches for its output.
+  segs=$(printf '%s' "$cmd" | awk "$SPLIT_AWK"); seg=${segs%$'\x1e'}
+  case $seg in ''|*$'\x1e'*|*$'\x04'*) return 0 ;; esac
+  cmd_words "$seg" || return 0
+  [ "$W0" = "$KC" ] || return 0
+  re='^[A-Za-z_][A-Za-z0-9_]*='
+  for ((i=0; i<WI; i++)); do [[ ${WA[i]} =~ $re ]] || return 0; done
+  verb=${WA[WI+1]:-}
   while IFS= read -r line; do
     line=${line%$'\r'}
     case $line in
       "admitted "*)
-        case $cmd in *"$KC submit"*) ;; *) continue ;; esac
+        [ "$verb" = submit ] || continue
         read -r _ run _ unit _ <<< "$line"
         printf '%s' "$unit" | grep -Eq '^[A-Za-z0-9_.-]+$' || continue
         emit unit.dispatched "$unit" "$(jq -cn --arg r "$run" '{run:$r, via:"keeld"}')" ;;
       "accepted "*)
-        case $cmd in *"$KC accept"*) ;; *) continue ;; esac
+        [ "$verb" = accept ] || continue
         re='^accepted ([^ ]+) ([0-9a-f]{7,64}) ([A-Za-z0-9_.-]+)$'
         [[ $line =~ $re ]] || continue
         run=${BASH_REMATCH[1]}; sha=${BASH_REMATCH[2]}; unit=${BASH_REMATCH[3]}
         commit_logged "$sha" || emit unit.committed "$unit" "$(jq -cn --arg c "$sha" --arg r "$run" '{commit:$c, run:$r}')" ;;
       *)
-        case $cmd in *"$KC status"*) ;; *) continue ;; esac
+        [ "$verb" = status ] || continue
         re='^([A-Za-z0-9_.-]+) a[0-9]+ [^ ]+ (Checked|DiffRejected|Killed|Accepted)( |$)'
         [[ $line =~ $re ]] || continue
         unit=${BASH_REMATCH[1]}

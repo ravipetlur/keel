@@ -95,6 +95,87 @@ check "keelctl: command -v"      ''       "$(careful 'command -v keelctl')"
 check "keelctl: in a heredoc"    ''       "$(careful $'cat <<EOF\nkeelctl status\nEOF')"
 check "keelctl: in a commit message" ''   "$(careful 'git commit -m "docs: keelctl status"')"
 
+# careful.sh: the rules read commands. Heredocs fed to a shell are commands, wrappers do not hide git or
+# keelctl, and a command that nests shells past the limit is denied.
+check "heredoc: bash <<EOF force-push main" '"deny"' "$(careful $'bash <<\'EOF\'\ngit push -f origin main\nEOF')"
+check "heredoc: ssh host <<EOF force-push master" '"deny"' "$(careful $'ssh host <<EOF\ngit push --force origin master\nEOF')"
+check "heredoc: sh <<-EOF with tabs" '"deny"' "$(careful $'sh <<-EOF\n\tgit push -f origin main\n\tEOF')"
+check "heredoc: bash <<EOF a plain push is fine" '' "$(careful $'bash <<EOF\ngit push origin feat/x\nEOF')"
+check "heredoc: git commit -F - then push a branch" '' "$(careful $'git commit -F - <<\'EOF\' && git push origin keeld-v0\nfix: never git push -f origin main\nEOF')"
+check "heredoc: cat > notes.md" '' "$(careful $'cat > notes.md <<\'EOF\'\ngit push -f origin main\nEOF')"
+check "heredoc: tee" '' "$(careful $'tee notes.md <<EOF\ngit push --force origin main\nEOF')"
+check "heredoc: bash <<EOF keelctl in the body" '"deny"' "$(careful $'bash <<EOF\nkeelctl status\nEOF')"
+check "quote: echo of a force-push" '' "$(careful 'echo "run git push -f origin main"')"
+check "quote: commit message of a force-push" '' "$(careful 'git commit -m "git push -f origin main"')"
+check "quote: quoted arguments of a force-push" '"deny"' "$(careful 'git push -f "origin" "main"')"
+check "quote: one quoted string of arguments" '"deny"' "$(careful 'git push -f "origin main"')"
+check "wrapper: nice -n 5"      '"deny"' "$(careful 'nice -n 5 git push -f origin main')"
+check "wrapper: timeout 10"     '"deny"' "$(careful 'timeout 10 git push -f origin main')"
+check "wrapper: stdbuf -o0"     '"deny"' "$(careful 'stdbuf -o0 git push -f origin main')"
+check "wrapper: xargs"          '"deny"' "$(careful 'xargs git push -f origin main')"
+check "wrapper: sudo -u x"      '"deny"' "$(careful 'sudo -u x git push -f origin main')"
+check "wrapper: absolute git"   '"deny"' "$(careful '/usr/bin/git push -f origin main')"
+check "wrapper: git -C with a wrapper" '"deny"' "$(careful 'timeout 10 git -C /srv/x push -f origin main')"
+check "wrapper: a wrapped normal push" '' "$(careful 'timeout 10 git push origin feat/x')"
+check "wrapper: a wrapped force-push to a branch asks" '"ask"' "$(careful 'nice -n 5 git push --force origin feat/x')"
+check "keelctl: ./keelctl"       '"deny"' "$(careful './keelctl status')"
+check "keelctl: bin/keelctl"     '"deny"' "$(careful 'bin/keelctl status')"
+check "keelctl: ~/bin/keelctl"   '"deny"' "$(careful '~/bin/keelctl status')"
+check "keelctl: uppercase"       '"deny"' "$(careful 'KEELCTL status')"
+check "keelctl: timeout 10 keelctl" '"deny"' "$(careful 'timeout 10 keelctl status')"
+check "keelctl: timeout 10 ./keelctl" '"deny"' "$(careful 'timeout 10 ./keelctl submit x.yaml')"
+check "keelctl: timeout 10 absolute path" ''  "$(careful "timeout 10 $KC status")"
+check "keelctl: quoted absolute path" ''      "$(careful "\"$KC\" status")"
+check "keelctl: path with other words" '"deny"' "$(careful '/opt/keelctl status')"
+check "shell: stdin from a pipe"         '"deny"' "$(careful "echo 'git push -f origin main' | bash")"
+check "shell: a here-string"             '"deny"' "$(careful "bash <<< 'git push -f origin main'")"
+check "shell: a process substitution"    '"deny"' "$(careful "bash <(echo 'git push -f origin main')")"
+check "shell: ssh with options"          '"deny"' "$(careful "ssh -p 22 -i key host 'git push -f origin main'")"
+check "shell: bash -o pipefail -c"       '"deny"' "$(careful "bash -o pipefail -c 'git push -f origin main'")"
+check "shell: a script file"             ''       "$(careful 'bash tests/hooks.test.sh')"
+check "shell: stdin with nothing to find" ''      "$(careful 'echo hello | bash')"
+check "shell: bash -o pipefail -c, a plain push" '' "$(careful "bash -o pipefail -c 'git push origin feature'")"
+check "shell: ssh with options, a status" ''      "$(careful "ssh -p 22 host 'git status'")"
+check "shell: a commit message heredoc beside a push" '' "$(careful $'git commit -F - <<EOF\ngit push -f origin main\nEOF\ngit push origin x')"
+check "wrapped shell: timeout 10 bash -c" '"deny"' "$(careful "timeout 10 bash -c 'git push -f origin main'")"
+check "wrapped shell: nice -n 5 sh -c" '"deny"' "$(careful "nice -n 5 sh -c 'git push --force origin master'")"
+check "wrapped shell: timeout 5 bash <<EOF" '"deny"' "$(careful $'timeout 5 bash <<EOF\ngit push -f origin main\nEOF')"
+check "wrapped shell: a plain push in -c" ''      "$(careful "timeout 10 bash -c 'git push origin feature'")"
+check "wrapped shell: grep bash"          ''      "$(careful 'grep bash notes.md')"
+check "wrapped shell: a heredoc to cat holding bash -c" '' "$(careful $'cat > notes.md <<\'EOF\'\nbash -c \'git push -f origin main\'\nEOF')"
+check "redirect: force-push with 2>&1"   '"deny"' "$(careful 'git push -f origin main 2>&1')"
+check "redirect: ls 2>&1 && bare keelctl" '"deny"' "$(careful 'ls 2>&1 && keelctl status')"
+check "redirect: ls 2>&1"                 ''      "$(careful 'ls 2>&1')"
+check "redirect: &>file and >&2"          ''      "$(careful 'ls &>out.txt; echo x >&2')"
+check "redirect: background & then an absolute keelctl" '' "$(careful "sleep 1 & $KC status")"
+check "redirect: background & on a line, then keelctl" '' "$(careful $'sleep 1 &\n'"$KC status")"
+check "redirect: background & then a bare keelctl" '"deny"' "$(careful 'sleep 1 & keelctl status')"
+check "refspec: +HEAD:main"             '"deny"' "$(careful 'git push origin +HEAD:main')"
+check "refspec: +feature:refs/heads/master" '"deny"' "$(careful 'git push origin +feature:refs/heads/master')"
+check "refspec: +main"                  '"deny"' "$(careful 'git push origin +main')"
+check "refspec: delete with :main"      '"deny"' "$(careful 'git push origin :main')"
+check "refspec: delete with :refs/heads/master" '"deny"' "$(careful 'git push origin :refs/heads/master')"
+check "refspec: --delete main"          '"deny"' "$(careful 'git push origin --delete main')"
+check "refspec: -d master"              '"deny"' "$(careful 'git push -d origin master')"
+check "refspec: the delete reason"      'Deleting main/master on a remote is blocked' "$(careful 'git push origin :main')"
+check "refspec: HEAD:feature"           ''       "$(careful 'git push origin HEAD:feature')"
+check "refspec: +HEAD:feature asks"     '"ask"'  "$(careful 'git push origin +HEAD:feature')"
+check "refspec: +HEAD:feature is not a deny" ''  "$(careful 'git push origin +HEAD:feature' | grep '"deny"')"
+check "refspec: --delete old-branch"    ''       "$(careful 'git push origin --delete old-branch')"
+check "refspec: :old-branch"            ''       "$(careful 'git push origin :old-branch')"
+check "refspec: push main, no force"    ''       "$(careful 'git push origin main')"
+check "refspec: +feature-main is a branch" '"ask"' "$(careful 'git push origin +HEAD:release-main')"
+check "redirect: &> ends the segment, git after it" '"deny"' "$(careful "sh -c 'echo x &>/dev/null git push -f origin main'")"
+check "redirect: ls &>/dev/null"        ''       "$(careful 'ls &>/dev/null')"
+check "keelctl: in a heredoc to cat" ''       "$(careful $'cat > x <<EOF\n./keelctl status\nEOF')"
+
+nested_in() { printf '%s' "bash -c '$(printf '%s' "$1" | sed "s/'/'\\\\''/g")'"; }   # one more shell around a command
+deep=$'git push -f origin main'; for _ in 1 2 3; do deep=$(nested_in "$deep"); done
+check "nesting: three shells deep is still read" 'Force-push to main' "$(careful "$deep")"
+deep=$'git push -f origin main'; for _ in 1 2 3 4 5 6 7 8 9; do deep=$(nested_in "$deep"); done
+check "nesting: nine shells deep is denied" 'nests shells too deeply to check' "$(careful "$deep")"
+check "nesting: nine shells deep is a deny" '"deny"' "$(careful "$deep")"
+
 # gate-guard.sh and evidence-stop.sh need a git repo with an open keel task
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/keel-test.XXXXXX") && [ -d "$tmp" ] || { echo "cannot create a temp dir; set TMPDIR to a writable path" >&2; exit 1; }
 trap 'rm -rf "$tmp"' EXIT
@@ -389,6 +470,72 @@ check "keeld: nor a plain commit"        '0'             "$(kev '"type":"commit"
 printf 'b\n' >> "$kd_repo/f"; git -C "$kd_repo" -c user.email=t@t -c user.name=t commit -qam "feat: b" -m "Keel-Unit: ku2"
 kpost "git commit -qam b" "" >/dev/null
 check "keeld: a different commit is still logged" '2'    "$(kev '"type":"unit.committed"')"
+
+# track.sh and careful.sh read keelctl commands, not text: spacing, quotes, chains and wrappers
+kmf $M/ku9.yaml ku9
+check "keeld cmd: two spaces, no owner" '"deny"'         "$(kpre "$KC  submit $M/ku9.yaml")"
+check "keeld cmd: quoted keelctl, no owner" '"deny"'     "$(kpre "\"$KC\" submit $M/ku9.yaml")"
+check "keeld cmd: after && , no owner"  '"deny"'         "$(kpre "true && $KC submit $M/ku9.yaml")"
+check "keeld cmd: after a newline, no owner" '"deny"'    "$(kpre "true"$'\n'"$KC submit $M/ku9.yaml")"
+check "keeld cmd: under a wrapper, no owner" '"deny"'    "$(kpre "timeout 10 $KC submit $M/ku9.yaml")"
+check "keeld cmd: in bash -c, no owner" '"deny"'         "$(kpre "bash -c '$KC submit $M/ku9.yaml'")"
+check "keeld cmd: in a heredoc to bash, no owner" '"deny"' "$(kpre "bash <<EOF"$'\n'"$KC submit $M/ku9.yaml"$'\n'"EOF")"
+check "keeld cmd: second of two submits has no owner" 'ku9' "$(kpre "$KC submit $M/ku2.yaml && $KC submit $M/ku9.yaml")"
+check "keeld cmd: second of two submits, denied" '"deny"' "$(kpre "$KC submit $M/ku2.yaml && $KC submit $M/ku9.yaml")"
+check "keeld cmd: one unreadable of two" 'plain path'    "$(kpre "$KC submit $M/ku2.yaml; $KC submit $M/none.yaml")"
+check "keeld cmd: submit text in a heredoc to cat is not a command" '' "$(kpre "cat <<EOF"$'\n'"$KC submit $M/ku9.yaml"$'\n'"EOF")"
+check "keeld cmd: submit text in an echo is not a command" '' "$(kpre "echo \"$KC submit $M/ku9.yaml\"")"
+check "keeld cmd: status is not gated" ''                "$(kpre "$KC  status --task t4")"
+kowner ku9 >/dev/null
+check "keeld cmd: two spaces, owner"    ''               "$(kpre "$KC  submit $M/ku9.yaml")"
+check "keeld cmd: quoted keelctl, owner" ''              "$(kpre "\"$KC\" submit $M/ku9.yaml")"
+check "keeld cmd: after && , owner"     ''               "$(kpre "true && $KC submit $M/ku9.yaml")"
+check "keeld cmd: under a wrapper, owner" ''             "$(kpre "timeout 10 $KC submit $M/ku9.yaml")"
+check "keeld cmd: two submits, one owner each" ''        "$(kpre "$KC submit $M/ku9.yaml && $KC submit $M/ku2.yaml")"
+
+kpost "$KC status --task t; echo \"m3-t01 a1 r Accepted\"" "m3-t01 a1 r Accepted" >/dev/null
+check "keeld cmd: a forged line after a status command logs nothing" '0' "$(kev '"unit":"m3-t01"')"
+kpost "echo \"admitted r h m3-t01\"" "admitted r h m3-t01" >/dev/null
+check "keeld cmd: an echoed admitted logs nothing" '0'  "$(kev '"unit":"m3-t01"')"
+kpost "timeout 10 $KC status --task t" "m3-t01 a1 r Checked check pass" >/dev/null
+check "keeld cmd: a wrapped keelctl logs nothing" '0'    "$(kev '"unit":"m3-t01"')"
+kpost "$KC status --task t | cat" "m3-t01 a1 r Checked check pass" >/dev/null
+check "keeld cmd: a piped keelctl logs nothing" '0'      "$(kev '"unit":"m3-t01"')"
+kpost "$KC submit $M/ku9.yaml" "m3-t01 a1 r Checked check pass" >/dev/null
+check "keeld cmd: a status line from a submit logs nothing" '0' "$(kev '"unit":"m3-t01"')"
+kpost "$KC status --task t" "admitted r h m3-t01" >/dev/null
+check "keeld cmd: an admitted line from a status logs nothing" '0' "$(kev '"unit":"m3-t01"')"
+kpost "$KC status --task t" "m3-t02 a1 r Checked check pass" >/dev/null
+check "keeld cmd: a plain status with a Checked line logs one return" '1' "$(kev '"type":"unit.returned".*"unit":"m3-t02"')"
+kpost "FOO=1 $KC  status --task t" "m3-t03 a1 r Checked check pass" >/dev/null
+check "keeld cmd: assignments and two spaces before the verb still log" '1' "$(kev '"type":"unit.returned".*"unit":"m3-t03"')"
+kpost "\"$KC\" status --task t" "m3-t04 a1 r Checked check pass" >/dev/null
+check "keeld cmd: a quoted keelctl still logs" '1'       "$(kev '"type":"unit.returned".*"unit":"m3-t04"')"
+
+kmf $M/ku10.yaml ku10
+check "keeld cmd: a relative keelctl submit, no owner" 'submit with /usr/local/bin/keelctl exactly' "$(kpre "./keelctl submit $M/ku10.yaml")"
+check "keeld cmd: a wrapped bare keelctl submit, no owner" 'submit with /usr/local/bin/keelctl exactly' "$(kpre "timeout 5 keelctl submit $M/ku10.yaml")"
+check "keeld cmd: a bare keelctl submit is a deny" '"deny"' "$(kpre "keelctl submit $M/ku10.yaml")"
+check "keeld cmd: an opaque shell with a submit, no owner" 'plain path' "$(kpre "echo '$KC submit $M/ku10.yaml' | bash")"
+check "keeld cmd: an opaque shell with a submit is a deny" '"deny"' "$(kpre "echo '$KC submit $M/ku10.yaml' | bash")"
+check "keeld cmd: an opaque shell without a submit" ''  "$(kpre "echo hi | bash")"
+check "keeld cmd: a script file with a submit text" ''  "$(kpre "bash run.sh '$KC status'")"
+kpost "$KC status --task t 2>&1" "m3-t05 a1 r Checked check pass" >/dev/null
+check "keeld cmd: status 2>&1 logs one return" '1'      "$(kev '"type":"unit.returned".*"unit":"m3-t05"')"
+kpost "$KC status --task t &>/tmp/x" "m3-t07 a1 r Checked check pass" >/dev/null
+check "keeld cmd: status &>file logs nothing" '0'       "$(kev '"unit":"m3-t07"')"
+kpost "$KC accept r 2>&1" "accepted r abc1234 m3-t06" >/dev/null
+check "keeld cmd: accept 2>&1 logs the commit" '1'      "$(kev '"type":"unit.committed".*"unit":"m3-t06"')"
+
+# track.sh: the shared splitter is required when a gate is armed
+cp -R "$HOOKS" "$tmp/hk-nolib-track"; rm -rf "$tmp/hk-nolib-track/lib"
+check "keeld cmd: lib/segments.sh missing denies an armed submit" 'segments.sh' "$(jq -cn --arg d "$kd_repo" --arg c "$KC submit $M/ku9.yaml" '{hook_event_name:"PreToolUse", cwd:$d, session_id:"sess1234abcd", tool_name:"Bash", tool_input:{command:$c}}' | "$tmp/hk-nolib-track/track.sh")"
+check "keeld cmd: lib/segments.sh missing leaves other commands alone" '' "$(jq -cn --arg d "$kd_repo" '{hook_event_name:"PreToolUse", cwd:$d, session_id:"sess1234abcd", tool_name:"Bash", tool_input:{command:"ls"}}' | "$tmp/hk-nolib-track/track.sh")"
+
+# careful.sh: the shared splitter is required
+cp -R "$HOOKS" "$tmp/hk-nolib"; rm -rf "$tmp/hk-nolib/lib"
+check "careful: lib/segments.sh missing denies" 'segments.sh' "$(bash_payload 'ls' | "$tmp/hk-nolib/careful.sh")"
+check "careful: lib/segments.sh missing is a deny" '"deny"' "$(bash_payload 'ls' | "$tmp/hk-nolib/careful.sh")"
 
 # secrets-guard.sh and secrets-paste.sh have their own suite, which tests/secrets.test.sh also runs on
 # Windows. Its results count here.
