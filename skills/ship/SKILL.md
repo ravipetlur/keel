@@ -7,6 +7,16 @@ description: The ship phase of the keel workflow. Turns verified work into small
 
 Goal: a PR a reviewer can trust in two minutes. Set `phase: ship`.
 
+## 0. On a keeld project
+
+If the task ran in keeld mode (`../keel/SKILL.md`, "Build on a keeld project"), the commits already exist: keeld made one per accepted unit, and their SHAs are what `unit.accepted` names. Skip section 1 and do this instead:
+
+1. Run `/usr/local/bin/keelctl fetch --task <slug>`. Only fetch sets `refs/keel/<slug>` in your repo. It answers `fetched refs/keel/<slug> <sha>`, then `merged <branch>` or `not merged: <why>` (`merged` means the policy's autoMerge already fast-forwarded your branch).
+2. Run `/usr/local/bin/keelctl verify --range <task base>..refs/keel/<slug>`. It must answer `ok <n> commits`. A line per bad commit means a commit that has no matching accept: stop and tell the user.
+3. Push the ref as the PR branch: `git push origin refs/keel/<slug>:refs/heads/<branch>`. Never rebase, squash or amend keeld's commits, and never force-push them.
+
+Then go on at section 2 for the PR.
+
 ## 1. Commits
 
 - Work on a branch, never directly on the default branch.

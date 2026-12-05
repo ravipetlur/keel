@@ -105,3 +105,17 @@ When a lease runs out at `attempt` 2, don't claim it. Set `status: waiting`, `ne
 - Before every reply to the user while a task is open: is the tracker current? If not, update it first. The Stop hook checks this for you and names what is missing.
 - When the user says the tracker is wrong: fix the data at once, then add a line to `.work/learnings.md`.
 - Status strings are exactly those in section 2. The page knows no synonyms.
+
+## 7. Keeld mode
+
+On a project built through keeld (`../keel/SKILL.md`, "Build on a keeld project") the board follows `/usr/local/bin/keelctl status --task <slug>`, not the builder's own report. Each line reads `<unit> a<attempt> <run> <state>[ check <pass|fail>][ rechecking][ commit <sha>]`. Sync after each status poll that changed something, in one batch as in section 4:
+
+| keeld says | Row `status` |
+|---|---|
+| Admitted, Running | `building` (the owner was recorded before the submit; extend `leaseUntil` on each sync while it runs) |
+| Returned | `building` (keeld is running the check) |
+| Checked, also while `rechecking` | `review`; `checks` from the line: `check pass` or `check fail` |
+| DiffRejected, a failed check, Killed | `fixing` once you send it back (record the owner again with a new `assignedAt`, `attempt` + 1, `reviewRounds` + 1); `waiting` with `need: "decision"` while you are deciding or the user must run `kill` |
+| Accepted | `done`, `closedAt`, `commit: <sha>` from the line (an extra field the page ignores; keep hashes out of notes), the `assignments` row `outcome: done` |
+
+The hook logs the same moments for you: `unit.dispatched` (with `via: "keeld"` and the run id) when a submit is admitted, `unit.returned` when a status poll shows Checked, DiffRejected, Killed or Accepted, and `unit.committed` when an accept answers `accepted`. The `accept` answer is what closes the card in the log, whatever trailer keeld's commit carries.

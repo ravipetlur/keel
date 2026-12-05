@@ -70,6 +70,7 @@ keel-secret run -- npm test          # output masked
 - [Hooks](docs/hooks.md). What gets blocked, flagged, or required.
 - [How keel tracks agent work](docs/tracking.md). Events, leases, push and pull assignment, and keeping the tracker in step.
 - [Secrets](docs/secrets.md). Keeping keys out of the model: commands, the guard hooks, and their limits.
+- [keeld](docs/keeld.md). Optional: building units in a sandbox outside the agent's own process, on Linux.
 - [Debugging](docs/debugging.md). The eight-step protocol and its variants.
 - [Customize](docs/customize.md). Where things live and how to change them.
 - [Principles](skills/keel/PRINCIPLES.md). The ten rules underneath it all.

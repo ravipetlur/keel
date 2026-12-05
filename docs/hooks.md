@@ -10,12 +10,15 @@ Skills are instructions the model can drift from. Hooks are scripts that run eve
 |---|---|
 | `rm -rf /`, `rm -rf ~`, `rm -rf $HOME` | `git push --force` to any branch |
 | Force-push to `main` or `master` | `git reset --hard`, `git clean -f` |
+| A bare keelctl (not the absolute path `/usr/local/bin/keelctl`) | |
 | | `git branch -D`, `git checkout -- .`, `git restore .` |
 | | `--no-verify` |
 | | `DROP TABLE/DATABASE/SCHEMA`, `TRUNCATE TABLE` |
 | | `kubectl delete`, `terraform destroy`, `helm uninstall` |
 
 Commands like `rm -rf node_modules` or `git branch -d merged` pass through to Claude Code's normal permissions.
+
+The force-push and keelctl rules read each command of a chain on its own, not the whole line: heredoc bodies and quoted text such as a commit message are skipped, a push's flags are matched case-sensitively (a commit's `-F` is not a force), and a command inside `bash -c '...'` is read too. A bare keelctl is denied because one found through `PATH` can lie about enrollment: call `/usr/local/bin/keelctl` ([keeld](keeld.md)).
 
 This is string matching. It catches the common mistakes, including ones hidden in chains like `git commit -m "x" && rm -rf /`. It is not a security boundary, and a determined command can get past it.
 
@@ -50,7 +53,7 @@ If the agent is only pausing to ask you something, its second attempt to stop al
 
 ## track
 
-**Runs:** on every tool call, when a builder is dispatched or returns, and when a session starts, compacts, ends a turn, fails or ends. It is active only while a keel task is open.
+**Runs:** on every tool call, when a builder is dispatched or returns, before a `/usr/local/bin/keelctl submit`, and when a session starts, compacts, ends a turn, fails or ends. It is active only while a keel task is open.
 
 It keeps the tracker current without relying on the agent to remember. Everything it sees goes to `.work/<task>/events.jsonl`, and on top of that:
 
@@ -58,6 +61,8 @@ It keeps the tracker current without relying on the agent to remember. Everythin
 |---|---|
 | A builder is dispatched with `keel-unit: <id>` | Refuses the dispatch unless the unit's owner was written to the tracker since its last dispatch |
 | An untagged Sonnet builder is dispatched in build | Reminds the agent to tag the unit |
+| `/usr/local/bin/keelctl submit <manifest>` | The same owner gate, on the unit id read from the manifest's `id:` line. With the gate armed, a manifest it cannot read (a symlink, a missing file, a variable or substitution in the path, a `cd` before it) is denied with a note to submit by a plain path from the repo root |
+| keelctl's answers: `admitted`, a `status --task` line, `accepted` | Log `unit.dispatched` (with the run id and `via: "keeld"`), `unit.returned` (Checked, DiffRejected, Killed or Accepted, once per dispatch) and `unit.committed` (with the commit and run). A commit that `accept` already logged is not logged again by the `git commit` check |
 | The agent tries to finish a turn | Blocks while board changes (dispatches, returns, commits, phase changes, counsel approval) have not reached the tracker, and names them |
 | A session starts, resumes or compacts | Tells the agent its session id, the open units with their leases, and what the tracker is missing |
 

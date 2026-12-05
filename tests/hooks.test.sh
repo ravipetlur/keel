@@ -63,6 +63,38 @@ check "terraform destroy"        '"ask"'  "$(careful 'terraform destroy -auto-ap
 check "plain ls"                 ''       "$(careful 'ls -la')"
 check "unparseable payload"      '"ask"'  "$(printf 'not json' | "$HOOKS/careful.sh")"
 
+# careful.sh: the force-push rule reads only the `git push` segment, with its flags case-sensitive
+check "push: heredoc commit then push a branch" '' "$(careful $'git commit -q -F - <<EOF && git push origin some-branch\nfix: resolve the main repo path\nEOF')"
+check "push: heredoc commit, push on the next line" '' "$(careful $'git commit -q -F - <<EOF\nfix: resolve the main repo path\nEOF\ngit push origin some-branch')"
+check "push: -F on commit, push a branch" ''       "$(careful 'git -C /srv/main commit -q -F msg.txt && git push origin some-branch')"
+check "push: heredoc that quotes a force-push" ''  "$(careful $'cat <<\'EOF\'\ngit push --force origin main\nEOF')"
+check "push: quoted force-push in a message" ''    "$(careful 'git commit -m "docs: never git push -f origin main"')"
+check "push: heredoc commit then force-push main" '"deny"' "$(careful $'git commit -q -F - <<EOF\nmsg\nEOF\ngit push --force origin main')"
+check "push: chained force-push +main"   '"deny"' "$(careful 'git commit -qm x && git push origin +main')"
+check "push: force-push main in sh -c"   '"deny"' "$(careful "bash -c 'git push -f origin main'")"
+check "push: heredoc commit then force-push branch asks" '"ask"' "$(careful $'git commit -q -F - <<EOF\nmsg\nEOF\ngit push --force-with-lease origin feat/x')"
+check "push: -F on commit is not a force-push ask" '' "$(careful 'git commit -F msg.txt && git push origin feat/x')"
+
+# careful.sh: keelctl is always called by its absolute path
+KC=/usr/local/bin/keelctl
+check "keelctl: bare submit"     '/usr/local/bin/keelctl' "$(careful 'keelctl submit x.yaml')"
+check "keelctl: bare submit denied" '"deny"' "$(careful 'keelctl submit x.yaml')"
+check "keelctl: the reason"      'a keelctl found through PATH can lie about enrollment' "$(careful 'keelctl submit x.yaml')"
+check "keelctl: sudo keelctl"    '"deny"' "$(careful 'sudo keelctl enroll')"
+check "keelctl: after cd"        '"deny"' "$(careful 'cd r && keelctl status')"
+check "keelctl: after env"       '"deny"' "$(careful 'env FOO=1 keelctl run a')"
+check "keelctl: after command"   '"deny"' "$(careful 'command keelctl status')"
+check "keelctl: in a pipeline"   '"deny"' "$(careful 'echo x | keelctl status')"
+check "keelctl: on a later line" '"deny"' "$(careful $'cd r\nkeelctl status')"
+check "keelctl: in sh -c"        '"deny"' "$(careful "sh -c 'keelctl status'")"
+check "keelctl: absolute path"   ''       "$(careful "$KC status")"
+check "keelctl: absolute path after cd" '' "$(careful "cd r && $KC status --task t")"
+check "keelctl: echo"            ''       "$(careful 'echo keelctl')"
+check "keelctl: grep"            ''       "$(careful 'grep keelctl notes.md')"
+check "keelctl: command -v"      ''       "$(careful 'command -v keelctl')"
+check "keelctl: in a heredoc"    ''       "$(careful $'cat <<EOF\nkeelctl status\nEOF')"
+check "keelctl: in a commit message" ''   "$(careful 'git commit -m "docs: keelctl status"')"
+
 # gate-guard.sh and evidence-stop.sh need a git repo with an open keel task
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/keel-test.XXXXXX") && [ -d "$tmp" ] || { echo "cannot create a temp dir; set TMPDIR to a writable path" >&2; exit 1; }
 trap 'rm -rf "$tmp"' EXIT
@@ -273,6 +305,90 @@ printf 't1\n' > "$tmp/.work/current"; rm -f "$tmp/.work/t1/gates.tsv"; [ "$symok
 printf 'it.skip("b", () => {})\n' > "$tmp/a.test.ts"; edit "$tmp/a.test.ts" >/dev/null
 check "gate: symlinked gates.tsv not followed" ''         "$(cat "$outside/rc")"
 skip_end
+
+# track.sh on a keeld project: keelctl calls reach the log, and a submit passes the owner gate
+kd_repo="$tmp/kd"; mkdir -p "$kd_repo/.work/t4/units"; git -C "$kd_repo" init -q
+printf 'x\n' > "$kd_repo/f"; git -C "$kd_repo" add . && git -C "$kd_repo" -c user.email=t@t -c user.name=t commit -qm init
+KURL="https://claude.ai/code/artifact/kd1"; KLOG="$kd_repo/.work/t4/events.jsonl"; M=.work/t4/units
+printf 't4\n' > "$kd_repo/.work/current"
+printf -- '---\nsize: M\nphase: build\ntracker: %s\n---\n# goal\n' "$KURL" > "$kd_repo/.work/t4/task.md"
+ktrk() { # hook event, extra payload fields (JSON object)
+  local x=${2:-}; [ -n "$x" ] || x='{}'
+  jq -cn --arg d "$kd_repo" --arg e "$1" --argjson x "$x" '{hook_event_name:$e, cwd:$d, session_id:"sess1234abcd"} + $x' | "$HOOKS/track.sh"
+}
+kev() { grep -c -- "$1" "$KLOG" 2>/dev/null; }
+kmf() { printf 'apiVersion: keel/v1alpha1\nkind: Unit\nid: %s\ntask: t4\nattempt: 1\n' "$2" > "$kd_repo/$1"; }
+kpre() { ktrk PreToolUse "$(jq -cn --arg c "$1" '{tool_name:"Bash", tool_input:{command:$c}}')"; }
+kpost() { # command, stdout
+  ktrk PostToolUse "$(jq -cn --arg c "$1" --arg o "$2" '{tool_name:"Bash", tool_input:{command:$c}, tool_response:{stdout:$o, stderr:"", interrupted:false}}')"
+}
+kowner() {
+  ktrk PostToolUse "$(jq -cn --arg u "$1" --arg at "at-$1-$RANDOM" --arg url "$KURL" \
+    '{tool_name:"ArtifactData", tool_input:{action:"update", url:$url, collection:"tasks", doc_id:$u, data:{status:"building", assignee:{session:"sess1234"}, assignedAt:$at, leaseUntil:"2099-01-01T00:00:00Z", attempt:1}}, tool_response:"ok"}')"
+}
+ktrk SessionStart '{"source":"startup"}' >/dev/null
+kmf $M/ku1.yaml ku1; kmf $M/ku2.yaml ku2
+
+check "keeld: submit allowed while the gate is not armed" '' "$(kpre "$KC submit $M/ku1.yaml")"
+kowner ku0 >/dev/null
+check "keeld: armed, no owner: submit denied" 'no owner recorded' "$(kpre "$KC submit $M/ku1.yaml")"
+check "keeld: the refusal is logged"     '1'             "$(kev '"type":"dispatch.refused","session":"sess1234","agent":"main","unit":"ku1"')"
+kowner ku1 >/dev/null
+check "keeld: owner recorded: submit allowed" ''         "$(kpre "$KC submit $M/ku1.yaml")"
+check "keeld: allowed submit logs nothing yet" '0'       "$(kev '"type":"unit.dispatched"')"
+check "keeld: id read with quotes and a comment" ''      "$(printf 'id: "ku1"  # the unit\n' > "$kd_repo/$M/q.yaml"; kpre "$KC submit $M/q.yaml")"
+check "keeld: a path relative to the working directory" '' "$(jq -cn --arg d "$kd_repo/.work/t4" --arg c "$KC submit units/ku1.yaml" '{hook_event_name:"PreToolUse", cwd:$d, session_id:"sess1234abcd", tool_name:"Bash", tool_input:{command:$c}}' | "$HOOKS/track.sh")"
+
+kpost "$KC submit $M/ku1.yaml" "admitted run-7 sha256:ab12 ku1" >/dev/null
+check "keeld: admitted logs a dispatch via keeld" '1'    "$(kev '"type":"unit.dispatched","session":"sess1234","agent":"main","unit":"ku1","data":{"run":"run-7","via":"keeld"}')"
+check "keeld: the same unit needs a new owner" '"deny"'  "$(kpre "$KC submit $M/ku1.yaml")"
+kpost "$KC submit $M/ku2.yaml" "rejected CAP_EXCEEDS_POLICY: egress example.com" >/dev/null
+kpost "$KC submit $M/ku2.yaml" "replayed run-7 Running ku1" >/dev/null
+kpost "$KC submit $M/ku2.yaml" "" >/dev/null
+ktrk PostToolUse "$(jq -cn --arg c "$KC submit $M/ku2.yaml" '{tool_name:"Bash", tool_input:{command:$c, run_in_background:true}, tool_response:{backgroundTaskId:"b1"}}')" >/dev/null
+kpost "echo admitted run-9 sha256:ab12 ku2" "admitted run-9 sha256:ab12 ku2" >/dev/null
+check "keeld: rejected, replayed, empty and echoed answers log nothing" '1' "$(kev '"via":"keeld"')"
+
+kowner ku2 >/dev/null
+check "keeld: a plain absolute manifest path" ''         "$(kpre "$KC submit $kd_repo/$M/ku2.yaml")"
+check "keeld: a variable in the path"    'plain path'    "$(kpre "$KC submit \$MANIFEST")"
+check "keeld: a variable denied"         '"deny"'        "$(kpre "$KC submit $M/\${U}.yaml")"
+check "keeld: a substitution in the path" '"deny"'       "$(kpre "$KC submit \$(ls $M/*.yaml)")"
+check "keeld: cd before submit"          'repo root'     "$(kpre "cd x && $KC submit $M/ku2.yaml")"
+check "keeld: missing manifest"          '"deny"'        "$(kpre "$KC submit $M/none.yaml")"
+check "keeld: manifest outside the repo" '"deny"'        "$(kpre "$KC submit ../x.yaml")"
+check "keeld: manifest with no id line"  '"deny"'        "$(printf 'kind: Unit\n' > "$kd_repo/$M/noid.yaml"; kpre "$KC submit $M/noid.yaml")"
+skip_if_nosym
+if [ "$symok" = 1 ]; then ln -s ku2.yaml "$kd_repo/$M/link.yaml"; ln -s units "$kd_repo/.work/t4/ulink"; fi
+check "keeld: symlinked manifest"        'plain path'    "$(kpre "$KC submit $M/link.yaml")"
+check "keeld: manifest in a symlinked dir" '"deny"'      "$(kpre "$KC submit .work/t4/ulink/ku2.yaml")"
+skip_end
+check "keeld: other keelctl verbs are not gated" ''      "$(kpre "$KC status --task t4")"
+
+st=$'ku1 a1 run-7 Checked check pass\nku2 a1 run-8 Running\nku3 a1 run-9 DiffRejected\nku4 a2 run-10 Killed\nku5 a1 run-11 Accepted commit abc123'
+kpost "$KC status --task t4 --wait 100s" "$st" >/dev/null; kpost "$KC status --task t4 --wait 100s" "$st" >/dev/null
+check "keeld: Checked logs one return"   '1'             "$(kev '"type":"unit.returned","session":"sess1234","agent":"main","unit":"ku1"')"
+check "keeld: the same status again logs no second return" '1' "$(kev '"type":"unit.returned".*"unit":"ku1"')"
+check "keeld: a Running unit has not returned" '0'       "$(kev '"type":"unit.returned".*"unit":"ku2"')"
+check "keeld: DiffRejected, Killed and Accepted return" '3' "$(kev '"type":"unit.returned".*"unit":"ku[345]"')"
+kpost "echo status" $'ku7 a1 run-13 Checked check pass' >/dev/null
+check "keeld: status text from another command is ignored" '0' "$(kev '"unit":"ku7"')"
+kpost "$KC status --task t4" "ku6 a1 run-12 Checked check fail rechecking" >/dev/null
+check "keeld: a failed check is a return" '1'            "$(kev '"type":"unit.returned".*"unit":"ku6"')"
+
+printf 'a\n' >> "$kd_repo/f"; git -C "$kd_repo" -c user.email=t@t -c user.name=t commit -qam "feat: a" -m "Keel-Unit: ku1"
+ksha=$(git -C "$kd_repo" rev-parse HEAD)
+kpost "$KC accept run-7" "rechecking run-7 ku1" >/dev/null
+kpost "$KC accept run-7" "rejected: run run-7 is not Checked" >/dev/null
+check "keeld: rechecking and a refused accept log nothing" '0' "$(kev '"type":"unit.committed"')"
+kpost "$KC accept run-7" "accepted run-7 $ksha ku1" >/dev/null
+check "keeld: accept logs the commit and run" '1'        "$(kev '"type":"unit.committed","session":"sess1234","agent":"main","unit":"ku1","data":{"commit":"'"$ksha"'","run":"run-7"}')"
+kpost "git commit -qam a" "" >/dev/null
+check "keeld: a git commit of the accepted SHA logs nothing more" '1' "$(kev '"type":"unit.committed"')"
+check "keeld: nor a plain commit"        '0'             "$(kev '"type":"commit"')"
+printf 'b\n' >> "$kd_repo/f"; git -C "$kd_repo" -c user.email=t@t -c user.name=t commit -qam "feat: b" -m "Keel-Unit: ku2"
+kpost "git commit -qam b" "" >/dev/null
+check "keeld: a different commit is still logged" '2'    "$(kev '"type":"unit.committed"')"
 
 # secrets-guard.sh and secrets-paste.sh have their own suite, which tests/secrets.test.sh also runs on
 # Windows. Its results count here.
