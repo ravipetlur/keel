@@ -64,7 +64,7 @@ autoMerge: false
 
 - `writableRoots`: the source and test directories you find, with a trailing slash each. Never the repo root, never anything in `protected`.
 - `protected`: keep the list above, and add the repo's own build, dependency, hook and editor config files.
-- `checks`: the repo's real test, vet and lint commands, copied from its scripts, `Makefile`, `package.json` or CI config. One name each (lowercase letters, digits, dashes). Do not invent a command the repo does not have.
+- `checks`: the repo's real test, vet and lint commands, copied from its scripts, `Makefile`, `package.json` or CI config. One name each (lowercase letters, digits, dashes). Do not invent a command the repo does not have. Each check is one line, or a literal `|` block for several lines: keeld refuses a folded `>` block and a value written over several lines. A check that needs a terminal fails under keeld.
 - `egress`: only what the checks and the builders need, for example the module proxy of the repo's package manager. Leave it empty when nothing is needed.
 - `model.allow`: the Sonnet model the policy should allow for builders (`claude-sonnet-5-5`).
 - Keep the budget and limit numbers unless the repo's checks are known to need more.
