@@ -72,9 +72,9 @@ cmd_words() {
     w=${WA[i]}
     case $w in
       [A-Za-z_]*=*|'!'|'{'|if|then|else|elif|do|while|until) ;;
-      sudo|env|time|exec|nohup|nice) wrap=1 ;;
+      sudo|env|time|exec|nohup|nice|builtin) wrap=1 ;;
       command) wrap=1; case ${WA[i+1]:-} in -v|-V) return 1 ;; esac ;;
-      -u|-g) [ "$wrap" = 1 ] && i=$((i+1)) ;;
+      -u|-g|-C|-D|--chdir) [ "$wrap" = 1 ] && i=$((i+1)) ;;
       -*) [ "$wrap" = 1 ] || break ;;
       *) break ;;
     esac
@@ -85,14 +85,27 @@ cmd_words() {
   return 0
 }
 
-# shell_script sets SH_SCRIPT to the commands a shell segment is given on its command line and SH_KNOWN to 1
+# shell_name <word> sets SH_NAME to bash, sh, zsh, dash, ksh, eval or ssh when the word's basename is that,
+# in any letter case, else to "". Only this function turns case matching off: callers match flags exactly.
+shell_name() {
+  local t=${1##*/}
+  SH_NAME=""
+  shopt -s nocasematch
+  case $t in
+    bash) SH_NAME=bash ;; sh) SH_NAME=sh ;; zsh) SH_NAME=zsh ;; dash) SH_NAME=dash ;; ksh) SH_NAME=ksh ;;
+    eval) SH_NAME=eval ;; ssh) SH_NAME=ssh ;;
+  esac
+  shopt -u nocasematch
+}
+
+# shell_script (for the shell in SH_NAME) sets SH_SCRIPT to the commands a shell segment is given on its command line and SH_KNOWN to 1
 # when its script source is known: a -c string (after option arguments: -o X, +o X, -O X, +O X), a script
 # file, a heredoc, ssh's remote command or eval's words. Stdin, a here-string, a process substitution and
 # anything unparsed are not known.
 shell_script() {   # shell_script <index of the first word after the shell>
   local j=$1 n=${#WA[@]} t re='^[0-9]*[<>&]+$'
   SH_SCRIPT=""; SH_KNOWN=0; SH_C=0
-  case $W0 in
+  case $SH_NAME in
     eval) while [ "$j" -lt "$n" ]; do SH_SCRIPT+=" ${WA[j]}"; j=$((j+1)); done; SH_KNOWN=1 ;;
     ssh)
       while [ "$j" -lt "$n" ]; do
@@ -121,38 +134,52 @@ shell_script() {   # shell_script <index of the first word after the shell>
 
 WALK_DEEP=0; SHELL_OPAQUE=0
 walk_segments() {
-  local -a todo=("$1"); local qi=0 seg head body hd=$'\004' ph=$'\003' k t
+  local -a todo=("$1"); local qi=0 seg head body hd=$'\004' ph=$'\003' k t seenv str
   WALK_DEEP=0; SHELL_OPAQUE=0
   while [ "$qi" -lt "${#todo[@]}" ]; do
     if [ "$qi" -ge 8 ]; then WALK_DEEP=1; return 0; fi
     while IFS= read -r -d $'\x1e' seg; do
       head=${seg%%"$hd"*}
       cmd_words "$head" || continue
-      case $W0 in
-        bash|sh|zsh|dash|ksh|eval|ssh)
-          shell_script $((WI+1))
+      shell_name "$W0"
+      if [ -n "$SH_NAME" ]; then
+        shell_script $((WI+1))
+        SH_SCRIPT=${SH_SCRIPT//"$ph"/ }
+        [[ $SH_SCRIPT == *[![:space:]]* ]] && todo+=("$SH_SCRIPT")
+        if [ "$seg" != "$head" ]; then
+          body=${seg#*"$hd"}; body=${body//"$hd"/$'\n'}
+          [[ $body == *[![:space:]]* ]] && todo+=("$body")
+          SH_KNOWN=1
+        fi
+        [ "$SH_KNOWN" = 1 ] || SHELL_OPAQUE=1
+        continue
+      fi
+      case $W0 in source|.) SHELL_OPAQUE=1 ;; esac
+      # env -S 'cmd args' runs the string as a command line.
+      seenv=0
+      for ((k=0; k<${#WA[@]}; k++)); do
+        t=${WA[k]}; str=""
+        case $t in
+          env|*/env) seenv=1 ;;
+          -S) [ "$seenv" = 1 ] && str=${WA[k+1]:-} ;;
+          --split-string=*) [ "$seenv" = 1 ] && str=${t#*=} ;;
+          -S?*) [ "$seenv" = 1 ] && str=${t#-S} ;;
+        esac
+        str=${str//"$ph"/ }
+        [[ $str == *[![:space:]]* ]] && todo+=("$str")
+      done
+      # A shell behind a wrapper (timeout 10 bash -c '...', timeout 10 ssh host '...'): its -c string or remote
+      # command is read; any other script source is opaque.
+      for ((k=WI; k<${#WA[@]}; k++)); do
+        shell_name "${WA[k]}"
+        case $SH_NAME in ''|eval) continue ;; esac
+        shell_script $((k+1))
+        if [ "$SH_NAME" = ssh ] && [ "$SH_KNOWN" = 1 ] || [ "$SH_C" = 1 ]; then
           SH_SCRIPT=${SH_SCRIPT//"$ph"/ }
           [[ $SH_SCRIPT == *[![:space:]]* ]] && todo+=("$SH_SCRIPT")
-          if [ "$seg" != "$head" ]; then
-            body=${seg#*"$hd"}; body=${body//"$hd"/$'\n'}
-            [[ $body == *[![:space:]]* ]] && todo+=("$body")
-            SH_KNOWN=1
-          fi
-          [ "$SH_KNOWN" = 1 ] || SHELL_OPAQUE=1
-          continue ;;
-      esac
-      # A shell behind a wrapper (timeout 10 bash -c '...'): its -c string is read; any other source is opaque.
-      for ((k=WI+1; k<${#WA[@]}; k++)); do
-        t=${WA[k]##*/}
-        case $t in bash|sh|zsh|dash|ksh)
-          shell_script $((k+1))
-          if [ "$SH_C" = 1 ]; then
-            SH_SCRIPT=${SH_SCRIPT//"$ph"/ }
-            [[ $SH_SCRIPT == *[![:space:]]* ]] && todo+=("$SH_SCRIPT")
-          else SHELL_OPAQUE=1
-          fi
-          break ;;
-        esac
+        else SHELL_OPAQUE=1
+        fi
+        break
       done
       "$2" || return 0
     done < <(printf '%s' "${todo[qi]}" | awk "$SPLIT_AWK")

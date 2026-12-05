@@ -235,9 +235,17 @@ load_segments() { . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/segments.
 # $KC and whose first argument is submit passes the owner gate; the first refusal stops the walk.
 submit_segment() {
   local i n=${#WA[@]} ki=-1 t unit="" reason
-  case $W0 in cd|pushd) SUB_CD=1 ;; esac
+  case ${W0##*/} in cd|pushd|popd) SUB_CD=1 ;; esac
+  for ((i=0; i<WI; i++)); do case ${WA[i]} in -C*|-D*|--chdir*) SUB_CD=1 ;; esac; done
   for ((i=0; i<n; i++)); do [ "${WA[i]##*/}" = keelctl ] && { ki=$i; break; }; done
-  [ "$ki" -ge 0 ] && [ "${WA[ki+1]:-}" = submit ] || return 0
+  [ "$ki" -ge 0 ] || return 0
+  if [ "${WA[ki]}" = "$KC" ]; then   # a verb computed when the command runs cannot be read
+    case ${WA[ki+1]:-} in *'$'*|*'`'*)
+      SUB_REASON="[keel track] The keelctl verb is computed when the command runs, so the owner gate cannot read it. Write the verb plainly: $KC submit .work/<slug>/units/<unit>.yaml."
+      return 1 ;;
+    esac
+  fi
+  [ "${WA[ki+1]:-}" = submit ] || return 0
   if [ "${WA[ki]}" != "$KC" ]; then
     SUB_REASON="[keel track] A keelctl found through PATH or a relative path can lie about enrollment: submit with $KC exactly, by a plain path from the repo root."
     return 1
@@ -256,9 +264,11 @@ submit_segment() {
 }
 
 pre_bash() { # every keelctl submit in the command passes the same owner gate as an Agent dispatch
-  local cmd pfx
+  local cmd cs pfx
   cmd=$(field '.tool_input.command')
-  case $cmd in *keelctl*submit*) ;; *) return 0 ;; esac
+  cs=$(printf '%s' "$cmd" | tr -d "'\"\\\\\$")   # without quotes, backslashes or $, as the reader sees it
+  case $cs in *keelctl*) ;; *) return 0 ;; esac
+  case $cs in *submit*) ;; *) return 0 ;; esac
   armed || return 0
   if ! load_segments; then
     deny "[keel track] hooks/lib/segments.sh is missing, so the owner gate cannot read this command. Reinstall the keel plugin."; return 0
@@ -274,9 +284,10 @@ pre_bash() { # every keelctl submit in the command passes the same owner gate as
 }
 
 keelctl_post() { # what keelctl printed: an admitted submit, a status poll, an accepted run
-  local cmd out line run sha unit re segs seg i verb
+  local cmd cs out line run sha unit re segs seg verb
   cmd=$(field '.tool_input.command')
-  case $cmd in *keelctl*) ;; *) return 0 ;; esac
+  cs=$(printf '%s' "$cmd" | tr -d "'\"\\\\\$")
+  case $cs in *keelctl*) ;; *) return 0 ;; esac
   out=$(field '.tool_response | if type == "object" then .stdout else empty end')
   [ -n "$out" ] || return 0
   load_segments || return 0
@@ -284,9 +295,7 @@ keelctl_post() { # what keelctl printed: an admitted submit, a status poll, an a
   segs=$(printf '%s' "$cmd" | awk "$SPLIT_AWK"); seg=${segs%$'\x1e'}
   case $seg in ''|*$'\x1e'*|*$'\x04'*) return 0 ;; esac
   cmd_words "$seg" || return 0
-  [ "$W0" = "$KC" ] || return 0
-  re='^[A-Za-z_][A-Za-z0-9_]*='
-  for ((i=0; i<WI; i++)); do [[ ${WA[i]} =~ $re ]] || return 0; done
+  [ "$WI" = 0 ] && [ "$W0" = "$KC" ] || return 0   # nothing before it: an assignment such as LD_PRELOAD could print the lines
   verb=${WA[WI+1]:-}
   while IFS= read -r line; do
     line=${line%$'\r'}
