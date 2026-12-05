@@ -62,6 +62,19 @@ function flush() {
   for (s = 1; s <= ns; s++) print S[s] HB[s] SEP
 }'
 
+# wrapper_name <word> sets WN to sudo, env, time, exec, nohup, nice, builtin or command when the word's
+# basename is that (/usr/bin/env too), in any letter case, else to "".
+wrapper_name() {
+  local t=${1##*/}
+  WN=""
+  shopt -s nocasematch
+  case $t in
+    sudo) WN=sudo ;; env) WN=env ;; time) WN=time ;; exec) WN=exec ;; nohup) WN=nohup ;; nice) WN=nice ;;
+    builtin) WN=builtin ;; command) WN=command ;;
+  esac
+  shopt -u nocasematch
+}
+
 # cmd_words <segment>: sets WA (the words), WI (the index of the command word, past environment assignments
 # and wrappers such as sudo and env), W0 (the command word) and WR (its arguments, each led by a space).
 # A wrapper's short options are walked letter by letter: the first letter that takes a value (sudo: u g C D h p
@@ -72,11 +85,11 @@ cmd_words() {
   local i=0 n w wrap=0 wn="" vals letters p ch val
   set -f; WA=($1); set +f; n=${#WA[@]}; WCD=0; WS=""
   while [ "$i" -lt "$n" ]; do
-    w=${WA[i]}
-    case $w in
+    w=${WA[i]}; wrapper_name "$w"
+    case ${WN:-$w} in
       [A-Za-z_]*=*|'!'|'{'|if|then|else|elif|do|while|until) ;;
-      sudo|env|time|exec|nohup|nice|builtin) wrap=1; wn=$w ;;
-      command) wrap=1; wn=$w; case ${WA[i+1]:-} in -v|-V) return 1 ;; esac ;;
+      sudo|env|time|exec|nohup|nice|builtin) wrap=1; wn=$WN ;;
+      command) wrap=1; wn=$WN; case ${WA[i+1]:-} in -v|-V) return 1 ;; esac ;;
       --split-string=*) [ "$wrap" = 1 ] || break; WS=${w#*=} ;;
       --split-string) [ "$wrap" = 1 ] || break; WS=${WA[i+1]:-}; i=$((i+1)) ;;
       --ch*=*) [ "$wrap" = 1 ] || break; WCD=1 ;;
@@ -154,7 +167,7 @@ shell_script() {   # shell_script <index of the first word after the shell>
 
 WALK_DEEP=0; SHELL_OPAQUE=0
 walk_segments() {
-  local -a todo=("$1"); local qi=0 seg head body hd=$'\004' ph=$'\003' k str
+  local -a todo=("$1"); local qi=0 seg head body hd=$'\004' ph=$'\003' k j t str found
   WALK_DEEP=0; SHELL_OPAQUE=0
   while [ "$qi" -lt "${#todo[@]}" ]; do
     if [ "$qi" -ge 8 ]; then WALK_DEEP=1; return 0; fi
@@ -190,6 +203,25 @@ walk_segments() {
         else SHELL_OPAQUE=1
         fi
         break
+      done
+      # Backstop: env -S / --split-string anywhere after a word whose basename is env (behind a wrapper cmd_words
+      # does not know, or past an unmodelled option). The string is read as a command line, once; if it cannot
+      # be found the line is opaque.
+      for ((k=0; k<${#WA[@]}; k++)); do
+        wrapper_name "${WA[k]}"
+        [ "$WN" = env ] || continue
+        for ((j=k+1; j<${#WA[@]}; j++)); do
+          t=${WA[j]}; str=""; found=0
+          case $t in
+            --split-string=*) found=1; str=${t#*=} ;;
+            --split-string) found=1; str=${WA[j+1]:-}; [ "$((j+1))" -lt "${#WA[@]}" ] || str="" ; [ -n "$str" ] || SHELL_OPAQUE=1 ;;
+            --*) ;;
+            -*S*) found=1; str=${t#*S}; [ -n "$str" ] || str=${WA[j+1]:-}; [ -n "$str" ] || SHELL_OPAQUE=1 ;;
+          esac
+          [ "$found" = 1 ] || continue
+          [ -z "$str" ] || [ "$str" = "$WS" ] || { str=${str//"$ph"/ }; [[ $str == *[![:space:]]* ]] && todo+=("$str"); }
+          break
+        done
       done
       "$2" || return 0
     done < <(printf '%s' "${todo[qi]}" | awk "$SPLIT_AWK")
