@@ -283,8 +283,13 @@ pre_bash() { # every keelctl submit in the command passes the same owner gate as
   return 0
 }
 
+recover_dispatch() { # unit, run, source: log the dispatch of a run keeld admitted when its submit answer was not read
+  events | jq -es --arg r "$2" 'any(.[]; .type == "unit.dispatched" and .data.run == $r)' >/dev/null 2>&1 && return 0
+  emit unit.dispatched "$1" "$(jq -cn --arg r "$2" --arg f "$3" '{run:$r, via:"keeld", from:$f}')"
+}
+
 keelctl_post() { # what keelctl printed: an admitted submit, a status poll, an accepted run
-  local cmd cs out line run sha unit re segs seg verb
+  local cmd cs out line run sha unit re segs seg verb state
   cmd=$(field '.tool_input.command')
   cs=$(printf '%s' "$cmd" | tr -d "'\"\\\\\$")
   case $cs in *keelctl*) ;; *) return 0 ;; esac
@@ -310,13 +315,24 @@ keelctl_post() { # what keelctl printed: an admitted submit, a status poll, an a
         re='^accepted ([^ ]+) ([0-9a-f]{7,64}) ([A-Za-z0-9_.-]+)$'
         [[ $line =~ $re ]] || continue
         run=${BASH_REMATCH[1]}; sha=${BASH_REMATCH[2]}; unit=${BASH_REMATCH[3]}
-        commit_logged "$sha" || emit unit.committed "$unit" "$(jq -cn --arg c "$sha" --arg r "$run" '{commit:$c, run:$r}')" ;;
+        commit_logged "$sha" && continue
+        recover_dispatch "$unit" "$run" accept
+        emit unit.committed "$unit" "$(jq -cn --arg c "$sha" --arg r "$run" '{commit:$c, run:$r}')" ;;
       *)
         [ "$verb" = status ] || continue
-        re='^([A-Za-z0-9_.-]+) a[0-9]+ [^ ]+ (Checked|DiffRejected|Killed|Accepted)( |$)'
+        re='^([A-Za-z0-9_.-]+) a[0-9]+ ([A-Za-z0-9_.-]+) (Admitted|Running|Returned|DiffRejected|Checked|Accepted|Killed|Superseded)( |$)'
         [[ $line =~ $re ]] || continue
-        unit=${BASH_REMATCH[1]}
-        since_dispatch "$unit" unit.returned || emit unit.returned "$unit" ;;
+        unit=${BASH_REMATCH[1]}; run=${BASH_REMATCH[2]}; state=${BASH_REMATCH[3]}; sha=""
+        # An Accepted line names its commit; one already logged means the whole run was logged by other means.
+        if [ "$state" = Accepted ] && [[ $line =~ \ commit\ ([0-9a-f]{7,64})$ ]]; then
+          sha=${BASH_REMATCH[1]}; ! commit_logged "$sha" || continue
+        fi
+        # An Accepted line without a commit recovers nothing: a dispatch from it would leave the unit open for good.
+        if [ "$state" != Accepted ] || [ -n "$sha" ]; then recover_dispatch "$unit" "$run" status; fi
+        case $state in DiffRejected|Checked|Accepted|Killed)
+          since_dispatch "$unit" unit.returned || since_dispatch "$unit" unit.committed || emit unit.returned "$unit" ;;
+        esac
+        [ -z "$sha" ] || emit unit.committed "$unit" "$(jq -cn --arg c "$sha" --arg r "$run" '{commit:$c, run:$r}')" ;;
     esac
   done <<< "$out"
 }

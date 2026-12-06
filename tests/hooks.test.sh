@@ -549,6 +549,7 @@ check "keeld cmd: after a newline, no owner" '"deny"'    "$(kpre "true"$'\n'"$KC
 check "keeld cmd: under a wrapper, no owner" '"deny"'    "$(kpre "timeout 10 $KC submit $M/ku9.yaml")"
 check "keeld cmd: in bash -c, no owner" '"deny"'         "$(kpre "bash -c '$KC submit $M/ku9.yaml'")"
 check "keeld cmd: in a heredoc to bash, no owner" '"deny"' "$(kpre "bash <<EOF"$'\n'"$KC submit $M/ku9.yaml"$'\n'"EOF")"
+kowner ku2 >/dev/null
 check "keeld cmd: second of two submits has no owner" 'ku9' "$(kpre "$KC submit $M/ku2.yaml && $KC submit $M/ku9.yaml")"
 check "keeld cmd: second of two submits, denied" '"deny"' "$(kpre "$KC submit $M/ku2.yaml && $KC submit $M/ku9.yaml")"
 check "keeld cmd: one unreadable of two" 'plain path'    "$(kpre "$KC submit $M/ku2.yaml; $KC submit $M/none.yaml")"
@@ -625,6 +626,81 @@ kpost "$KC status --task t &>/tmp/x" "m3-t07 a1 r Checked check pass" >/dev/null
 check "keeld cmd: status &>file logs nothing" '0'       "$(kev '"unit":"m3-t07"')"
 kpost "$KC accept r 2>&1" "accepted r abc1234 m3-t06" >/dev/null
 check "keeld cmd: accept 2>&1 logs the commit" '1'      "$(kev '"type":"unit.committed".*"unit":"m3-t06"')"
+
+# track.sh on a keeld project: a dispatch whose submit answer was not readable is recovered from keeld's later lone answers
+kseq() { jq -r --arg u "$1" 'select(.unit == $u) | .type' "$KLOG" | paste -sd, -; }
+kopen() { ktrk SessionStart '{"source":"resume"}' | jq -r '.hookSpecificOutput.additionalContext' | grep -c -- "^- $1:"; }
+KD='"type":"unit.dispatched","session":"sess1234","agent":"main"'
+
+kpost "cd x && $KC submit $M/tu1.yaml" "admitted run-A h tu1" >/dev/null
+check "keeld recover: a chained submit logs no dispatch" '' "$(kseq tu1)"
+kpost "$KC status --task t4" "tu1 a1 run-A Running" >/dev/null
+check "keeld recover: a lone status recovers the dispatch, with its source" '1' "$(kev "$KD"',"unit":"tu1","data":{"run":"run-A","via":"keeld","from":"status"}')"
+check "keeld recover: a Running line logs no return" 'unit.dispatched' "$(kseq tu1)"
+kpost "$KC status --task t4" "tu1 a1 run-A Running" >/dev/null
+check "keeld recover: the same status again logs no second dispatch" 'unit.dispatched' "$(kseq tu1)"
+kpost "$KC status --task t4" "tu1 a1 run-A Checked check pass" >/dev/null
+check "keeld recover: the dispatch comes before the return" 'unit.dispatched,unit.returned' "$(kseq tu1)"
+kpost "$KC status --task t4" "tu1 a2 run-D Running" >/dev/null
+check "keeld recover: the next attempt recovers its own run" 'unit.dispatched,unit.returned,unit.dispatched' "$(kseq tu1)"
+check "keeld recover: it carries the new run" '1'       "$(kev "$KD"',"unit":"tu1","data":{"run":"run-D","via":"keeld","from":"status"}')"
+check "keeld recover: an uncommitted recovered unit is open" '1' "$(kopen tu1)"
+
+kpost "sed s/a/b/ $M/x.yaml > $M/tu2.yaml && cat $M/tu2.yaml && $KC submit $M/tu2.yaml" "admitted run-B h tu2" >/dev/null
+check "keeld recover: the sed, cat, submit chain logs no dispatch" '' "$(kseq tu2)"
+kpost "$KC accept run-B" "accepted run-B a1b2c3d4 tu2" >/dev/null
+check "keeld recover: a lone accept recovers the dispatch, then logs the commit" 'unit.dispatched,unit.committed' "$(kseq tu2)"
+check "keeld recover: the accept recovery names its source" '1' "$(kev "$KD"',"unit":"tu2","data":{"run":"run-B","via":"keeld","from":"accept"}')"
+kpost "$KC status --task t4" "tu2 a1 run-B Accepted check pass commit a1b2c3d4" >/dev/null
+check "keeld recover: a later Accepted line logs no return after the commit" 'unit.dispatched,unit.committed' "$(kseq tu2)"
+
+kpost "cd x && $KC submit $M/tu3.yaml" "admitted run-E h tu3" >/dev/null
+kpost "cd x && $KC accept run-E" "accepted run-E a2b3c4d5 tu3" >/dev/null
+check "keeld recover: a chained submit and accept log nothing" '' "$(kseq tu3)"
+kpost "$KC status --task t4" "tu3 a1 run-E Accepted check pass commit a2b3c4d5" >/dev/null
+check "keeld recover: an Accepted line logs dispatch, return, commit in order" 'unit.dispatched,unit.returned,unit.committed' "$(kseq tu3)"
+check "keeld recover: its commit and run are logged" '1' "$(kev '"unit":"tu3","data":{"commit":"a2b3c4d5","run":"run-E"}')"
+check "keeld recover: its dispatch names the status" '1' "$(kev "$KD"',"unit":"tu3","data":{"run":"run-E","via":"keeld","from":"status"}')"
+check "keeld recover: the committed unit is not open" '0' "$(kopen tu3)"
+kpost "$KC status --task t4" "tu3 a1 run-E Accepted check pass commit a2b3c4d5" >/dev/null
+check "keeld recover: the same Accepted line again logs nothing" 'unit.dispatched,unit.returned,unit.committed' "$(kseq tu3)"
+
+jq -cn '{at:"2026-01-01T00:00:00Z",type:"unit.returned",session:"s",agent:"main",unit:"tu4"}' >> "$KLOG"
+jq -cn '{at:"2026-01-01T00:00:01Z",type:"unit.committed",session:"s",agent:"main",unit:"tu4",data:{commit:"a3b4c5d6",run:"run-F"}}' >> "$KLOG"
+kpost "$KC status --task t4" "tu4 a1 run-F Accepted check pass commit a3b4c5d6" >/dev/null
+check "keeld recover: an Accepted line whose commit is logged logs nothing" 'unit.returned,unit.committed' "$(kseq tu4)"
+check "keeld recover: that committed unit is not open" '0' "$(kopen tu4)"
+
+kpost "$KC submit $M/tu5.yaml" "admitted run-C h tu5" >/dev/null
+kpost "$KC status --task t4" "tu5 a1 run-C Running" >/dev/null
+kpost "$KC status --task t4" "tu5 a1 run-C Checked check pass" >/dev/null
+check "keeld recover: a logged admitted is never logged twice" 'unit.dispatched,unit.returned' "$(kseq tu5)"
+check "keeld recover: and keeps no from" '1'            "$(kev "$KD"',"unit":"tu5","data":{"run":"run-C","via":"keeld"}')"
+
+kpost "$KC status --task t4; echo x" "tf1 a1 run-F1 Checked check pass" >/dev/null
+kpost "$KC status --task t4 | cat" "tf1 a1 run-F1 Checked check pass" >/dev/null
+kpost "echo accepted run-F1 a4b5c6d7 tf1" "accepted run-F1 a4b5c6d7 tf1" >/dev/null
+kpost "$KC accept run-F1; echo x" "accepted run-F1 a4b5c6d7 tf1" >/dev/null
+kpost "$KC status --task t4" "tf1 a1 run;x Checked check pass" >/dev/null
+kpost "$KC status --task t4" "tf1 a1 run/x Running" >/dev/null
+check "keeld recover: forged and malformed lines log nothing" '' "$(kseq tf1)"
+
+for s in Admitted:0 Running:0 Returned:0 Superseded:0 DiffRejected:1 Checked:1 Killed:1; do
+  kpost "$KC status --task t4" "tst-${s%:*} a1 run-s-${s%:*} ${s%:*}" >/dev/null
+  case ${s#*:} in 0) want=unit.dispatched ;; *) want=unit.dispatched,unit.returned ;; esac
+  check "keeld recover: a ${s%:*} line" "$want" "$(kseq "tst-${s%:*}")"
+done
+kpost "$KC status --task t4" "tst-nc a1 run-nc Accepted check pass commit abc12" >/dev/null
+check "keeld recover: an Accepted line with a short commit only returns" 'unit.returned' "$(kseq tst-nc)"
+kpost "$KC status --task t4" "tst-nc2 a1 run-nc2 Accepted" >/dev/null
+check "keeld recover: an Accepted line with no commit only returns" 'unit.returned' "$(kseq tst-nc2)"
+
+kmf $M/tg1.yaml tg1; kowner tg1 >/dev/null
+check "keeld recover: before the recovery the owner allows a submit" '' "$(kpre "$KC submit $M/tg1.yaml")"
+kpost "cd x && $KC submit $M/tg1.yaml" "admitted run-G h tg1" >/dev/null
+kpost "$KC status --task t4" "tg1 a1 run-G Running" >/dev/null
+check "keeld recover: a recovered dispatch arms the owner gate" '"deny"' "$(kpre "$KC submit $M/tg1.yaml")"
+
 
 # track.sh: the shared splitter is required when a gate is armed
 cp -R "$HOOKS" "$tmp/hk-nolib-track"; rm -rf "$tmp/hk-nolib-track/lib"
