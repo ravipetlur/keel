@@ -133,7 +133,7 @@ Any answer from keelctl other than success, or exit 3 on the first status check,
 
 A question that an experiment can answer is not a question for the user. Prototype it (see shape) and let the result decide.
 
-When the user says they are stepping away ("run until done", "going to bed"), keep going without asking reversible questions. Log each decision you would otherwise have asked about as a row in `.work/<slug>/decisions.tsv` with the columns `when`, `decision`, `why`, `how to reverse`.
+When the user says they are stepping away ("run until done", "going to bed"), keep going without asking reversible questions. Log each decision you would otherwise have asked about as a row in `.work/<slug>/decisions.tsv` with the columns `when`, `decision`, `why`, `how to reverse`; each `when` comes from `date -u +%FT%TZ`.
 
 ## 5. Reply
 

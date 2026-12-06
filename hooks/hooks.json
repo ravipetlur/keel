@@ -18,6 +18,12 @@
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/track.sh\"" }
         ]
+      },
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|ArtifactData|mcp__.*__db_write",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/clock-guard.sh\"" }
+        ]
       }
     ],
     "PostToolUse": [

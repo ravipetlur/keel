@@ -1,6 +1,6 @@
 # Hooks
 
-Skills are instructions the model can drift from. Hooks are scripts that run every time, so keel uses them for the rules that matter most. There are six.
+Skills are instructions the model can drift from. Hooks are scripts that run every time, so keel uses them for the rules that matter most. There are seven.
 
 ## careful
 
@@ -92,11 +92,28 @@ It blocks a message that contains a well-known key format: Anthropic, OpenAI, Gi
 
 Claude Code may already have saved the message to local history, so rotate a live key.
 
+## clock-guard
+
+**Runs:** before every Bash command, file write and tracker write, in every session, whether or not a keel task is open (a tracker write after `.work/current` is deleted is still checked).
+
+It denies a write that holds a UTC time more than 2 minutes after the machine's clock. A time written from memory runs ahead; the deny reason gives the time, where it is, how far ahead, and the hook's own now, and says to run `date -u +%FT%TZ` in a call of its own and write that time.
+
+What it reads:
+
+- **A keel tracker:** an `ArtifactData` write whose `url` is the `tracker:` of any `.work/*/task.md` in the repo, and a `db_write` to it (by that URL, or by the database's UUID slug when the repo has a tracker and every path is in a keel collection: `project/`, `status/`, `milestones/`, `tasks/`, `assignments/`, `asks/`). Every string that is wholly a time is checked, at any depth, in `data`, in each batch write, and in the JSON of a `file_path` (a regular file, not a link, up to 1 MB).
+- **A decision log:** a Write, Edit or MultiEdit to `.work/<slug>/decisions.tsv`, and a Bash command that mentions `decisions.tsv` (a `printf >>`, `tee -a` or heredoc). A time computed when the command runs (`$(date -u +%FT%TZ)`) is not a literal and passes.
+
+A time is `YYYY-MM-DDTHH:MM[:SS[.fff]]Z`. An offset (`+00:00`), a bare `HH:MMZ` and a string that is not a real date are not read. These keys are future by design and are never checked: a key starting with `planned` or `expected`, or ending in `Until` or `Eta` (`leaseUntil`, `plannedEnd`, `expectedAt`, `milestoneEta`). The match is case-sensitive. On the tracker, a time inside a sentence (a `headline`) is not checked; in the decision log every time is.
+
+It is a mistake catcher, not a boundary. Without jq, or with a payload it cannot parse, it lets the call through. Known limits: `ArtifactData` `str_replace` and `db_str_replace` are not read; on Bash, a future literal anywhere in a command that merely mentions `decisions.tsv` (a commit message, a grep) is denied; a `db_write` by UUID to another artifact whose paths all sit in the keel collections is read as a tracker write.
+
 ## Turning them off
 
 The hooks come with the plugin. To turn all of them off, disable the plugin with `/plugin`. gate-guard, evidence-stop and track are already quiet whenever no keel task is open. To end a task early, delete `.work/current`.
 
 To turn off secrets-guard and secrets-paste together, set `KEEL_SECRETS=off`.
+
+To turn off clock-guard, set `KEEL_CLOCK_GUARD=off`.
 
 For track alone, set `KEEL_TRACK=off` (no logging at all) or `KEEL_TRACK_GATE=off` (it keeps logging but never refuses or blocks) in the `env` block of your Claude Code settings.
 

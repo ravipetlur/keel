@@ -48,7 +48,7 @@ Card color says whether the owner must act: `waiting` is amber (**needs your dec
 
 `who` names the role that has the row: "Sonnet" for build units, "Fable" for plan reviews, "Opus" for prove and ship rows, "You" when it waits on the user.
 
-Times are UTC ISO strings from `date -u +%FT%TZ`. A `planned*` field is set once, when Fable approves the plan, and never moved. Re-forecasts go only into `expected*` fields.
+Times are UTC ISO strings from `date -u +%FT%TZ`. A `planned*` field is set once, when Fable approves the plan, and never moved. Re-forecasts go only into `expected*` fields. The `clock-guard` hook refuses a tracker time more than 2 minutes ahead of the clock outside `planned*`, `expected*`, `*Until` and `*Eta`, so take every `at`, `closedAt` and `updatedAt` from `date -u +%FT%TZ`, never from memory.
 
 ## 3. What goes where
 

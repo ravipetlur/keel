@@ -712,6 +712,105 @@ cp -R "$HOOKS" "$tmp/hk-nolib"; rm -rf "$tmp/hk-nolib/lib"
 check "careful: lib/segments.sh missing denies" 'segments.sh' "$(bash_payload 'ls' | "$tmp/hk-nolib/careful.sh")"
 check "careful: lib/segments.sh missing is a deny" '"deny"' "$(bash_payload 'ls' | "$tmp/hk-nolib/careful.sh")"
 
+# clock-guard.sh: a tracker or decision-log write holding a time more than 2 minutes ahead of the clock is denied.
+# Test times come from the real clock, so the suite runs the same on macOS and Linux.
+cgt() { jq -rn "now | floor + ($1) | todate"; }
+cg_t0=$(cgt 0); cg_past=$(cgt -3600); cg_120=$(cgt 120); cg_180=$(cgt 180); cg_600=$(cgt 600)
+cg_far=$(cgt 2592000)
+cg_nosec=${cg_600%:??Z}Z; cg_frac=${cg_600%Z}.250Z
+cg_id=RbmuY8hbXmRMQDgjo1EWEd; cg_url="https://claude.ai/public/artifacts/$cg_id"
+cg_uuid=c7364a4a-f45f-48e3-b00a-b6222b3828f2
+# each repo is its own git repo: $tmp is one, and the hook reads the repo at the payload's cwd
+cg_repo="$tmp/cg-repo"; mkdir -p "$cg_repo/.work/a" "$cg_repo/.work/b"; git -C "$cg_repo" init -q
+printf -- '---\nsize: S\ntracker: none (S task)\n---\n' > "$cg_repo/.work/a/task.md"
+printf -- '---\nsize: M\ntracker: "%s?v=1"\n---\n' "$cg_url/" > "$cg_repo/.work/b/task.md"
+cg_log="$cg_repo/.work/b/decisions.tsv"
+cg_run() { "$HOOKS/clock-guard.sh"; }
+
+cgpay() { # kind, time: a payload of that kind holding the time in a closedAt field or a decision-log row
+  case $1 in
+    art)   jq -cn --arg c "$cg_repo" --arg u "$cg_url" --arg t "$2" '{tool_name:"ArtifactData",cwd:$c,tool_input:{url:$u,action:"update",collection:"tasks",doc_id:"m1-t01",data:{closedAt:$t}}}' ;;
+    batch) jq -cn --arg c "$cg_repo" --arg u "$cg_url" --arg t "$2" '{tool_name:"ArtifactData",cwd:$c,tool_input:{url:$u,action:"batch",writes:[{action:"update",collection:"tasks",doc_id:"m1-t00",data:{status:"done"}},{action:"update",collection:"tasks",doc_id:"m1-t01",data:{closedAt:$t}}]}}' ;;
+    fileabs) jq -cn --arg t "$2" '{closedAt:$t}' > "$cg_repo/d-abs.json"
+           jq -cn --arg c "$cg_repo" --arg u "$cg_url" --arg f "$cg_repo/d-abs.json" '{tool_name:"ArtifactData",cwd:$c,tool_input:{url:$u,action:"update",collection:"tasks",doc_id:"m1-t01",file_path:$f}}' ;;
+    filerel) jq -cn --arg t "$2" '{closedAt:$t}' > "$cg_repo/d-rel.json"
+           jq -cn --arg c "$cg_repo" --arg u "$cg_url" '{tool_name:"ArtifactData",cwd:$c,tool_input:{url:$u,action:"update",collection:"tasks",doc_id:"m1-t01",file_path:"d-rel.json"}}' ;;
+    dbuuid) jq -cn --arg c "$cg_repo" --arg s "$cg_uuid" --arg t "$2" '{tool_name:"mcp__claude-artifacts__db_write",cwd:$c,tool_input:{slug:$s,ops:[{op:"set",path:"tasks/m1-t01",data:{closedAt:$t}}]}}' ;;
+    dburl)  jq -cn --arg c "$cg_repo" --arg s "$cg_url" --arg t "$2" '{tool_name:"mcp__claude-artifacts__db_write",cwd:$c,tool_input:{slug:$s,ops:[{op:"set",path:"tasks/m1-t01",data:{closedAt:$t}}]}}' ;;
+    write)  jq -cn --arg c "$cg_repo" --arg f "$cg_log" --arg t "$2" '{tool_name:"Write",cwd:$c,tool_input:{file_path:$f,content:($t+"\tdecided\twhy\trevert\n")}}' ;;
+    edit)   jq -cn --arg c "$cg_repo" --arg t "$2" '{tool_name:"Edit",cwd:$c,tool_input:{file_path:".work/b/decisions.tsv",old_string:"x",new_string:($t+"\tdecided")}}' ;;
+    multi)  jq -cn --arg c "$cg_repo" --arg f "$cg_log" --arg t "$2" '{tool_name:"MultiEdit",cwd:$c,tool_input:{file_path:$f,edits:[{old_string:"x",new_string:"y"},{old_string:"p",new_string:($t+"\tdecided")}]}}' ;;
+    printf) jq -cn --arg c "$cg_repo" --arg t "$2" --arg q "'" '{tool_name:"Bash",cwd:$c,tool_input:{command:("printf " + $q + "%s\\t%s\\n" + $q + " " + $q + $t + $q + " decided >> .work/b/decisions.tsv")}}' ;;
+    heredoc) jq -cn --arg c "$cg_repo" --arg t "$2" '{tool_name:"Bash",cwd:$c,tool_input:{command:("cat >> .work/b/decisions.tsv <<EOF\n" + $t + "\tdecided\twhy\trevert\nEOF")}}' ;;
+  esac
+}
+cg_kinds="art batch fileabs filerel dbuuid dburl write edit multi printf heredoc"
+
+for k in $cg_kinds; do
+  check "clock-guard: $k +10 min is denied and says how to get the time" '"deny".*date -u +%FT%TZ' "$(cgpay $k "$cg_600" | cg_run)"
+  check "clock-guard: $k now passes"  '' "$(cgpay $k "$cg_t0" | cg_run)"
+  check "clock-guard: $k past passes" '' "$(cgpay $k "$cg_past" | cg_run)"
+done
+check "clock-guard: the reason names the time"            "$cg_600" "$(cgpay art "$cg_600" | cg_run)"
+check "clock-guard: the reason names the key"             'closedAt' "$(cgpay art "$cg_600" | cg_run)"
+check "clock-guard: the reason says where a future time goes" 'planned' "$(cgpay art "$cg_600" | cg_run)"
+check "clock-guard: a decision-log reason names the log"  'decision log' "$(cgpay write "$cg_600" | cg_run)"
+
+# The boundary is 2 minutes, on a tracker and on a decision log
+for k in art write; do
+  check "clock-guard: $k +120 s passes"  '' "$(cgpay $k "$cg_120" | cg_run)"
+  check "clock-guard: $k +180 s is denied" '"deny"' "$(cgpay $k "$cg_180" | cg_run)"
+  check "clock-guard: $k +10 min without seconds is denied" '"deny"' "$(cgpay $k "$cg_nosec" | cg_run)"
+  check "clock-guard: $k +10 min with a fraction is denied"  '"deny"' "$(cgpay $k "$cg_frac" | cg_run)"
+done
+
+# Keys that are future by design; every other key is checked, at any depth
+cgdata() { jq -cn --arg c "$cg_repo" --arg u "$cg_url" --argjson d "$1" '{tool_name:"ArtifactData",cwd:$c,tool_input:{url:$u,action:"update",collection:"tasks",doc_id:"m1-t01",data:$d}}'; }
+for key in leaseUntil plannedEnd plannedAt expectedAt milestoneEta; do
+  check "clock-guard: $key may be far in the future" '' "$(cgdata "$(jq -cn --arg k "$key" --arg t "$cg_far" '{($k):$t}')" | cg_run)"
+done
+check "clock-guard: a nested leaseUntil may be far in the future" '' "$(cgdata "$(jq -cn --arg t "$cg_far" '{assignee:{leaseUntil:$t}}')" | cg_run)"
+check "clock-guard: updatedAt far ahead is denied" '"deny"' "$(cgdata "$(jq -cn --arg t "$cg_far" '{updatedAt:$t}')" | cg_run)"
+check "clock-guard: closedAt inside an array is denied" '"deny"' "$(cgdata "$(jq -cn --arg t "$cg_far" '{entries:[{closedAt:$t}]}')" | cg_run)"
+check "clock-guard: key match is case-sensitive (Leaseuntil is checked)" '"deny"' "$(cgdata "$(jq -cn --arg t "$cg_far" '{Leaseuntil:$t}')" | cg_run)"
+check "clock-guard: a batch with an exempt time and a bad closedAt is denied" '"deny"' "$(jq -cn --arg c "$cg_repo" --arg u "$cg_url" --arg t "$cg_far" '{tool_name:"ArtifactData",cwd:$c,tool_input:{url:$u,action:"batch",writes:[{data:{leaseUntil:$t}},{data:{closedAt:$t}}]}}' | cg_run)"
+check "clock-guard: ...and the reason names closedAt" 'closedAt' "$(jq -cn --arg c "$cg_repo" --arg u "$cg_url" --arg t "$cg_far" '{tool_name:"ArtifactData",cwd:$c,tool_input:{url:$u,action:"batch",writes:[{data:{leaseUntil:$t}},{data:{closedAt:$t}}]}}' | cg_run)"
+check "clock-guard: a future time inside a sentence passes" '' "$(cgdata "$(jq -cn --arg t "$cg_far" '{headline:("Expect it by "+$t+" or so")}')" | cg_run)"
+check "clock-guard: a delete op without data passes" '' "$(jq -cn --arg c "$cg_repo" --arg s "$cg_uuid" '{tool_name:"mcp__claude-artifacts__db_write",cwd:$c,tool_input:{slug:$s,ops:[{op:"delete",path:"tasks/m1-t01"}]}}' | cg_run)"
+
+# Which trackers: .work/current is not needed, and the second task's tracker counts (task a is "none")
+check "clock-guard: no .work/current is needed" '"deny"' "$([ ! -e "$cg_repo/.work/current" ] && cgpay art "$cg_600" | cg_run)"
+
+# Untouched
+check "clock-guard: ArtifactData to another artifact passes" '' "$(cgpay art "$cg_600" | jq -c '.tool_input.url="https://claude.ai/public/artifacts/OtherArtifact999"' | cg_run)"
+check "clock-guard: db_write by URL to another artifact passes" '' "$(cgpay dburl "$cg_600" | jq -c '.tool_input.slug="https://claude.ai/public/artifacts/OtherArtifact999"' | cg_run)"
+check "clock-guard: db_write by UUID outside the keel collections passes" '' "$(cgpay dbuuid "$cg_600" | jq -c '.tool_input.ops[0].path="notes/n1"' | cg_run)"
+check "clock-guard: db_write by UUID with one path outside the collections passes" '' "$(cgpay dbuuid "$cg_600" | jq -c '.tool_input.ops += [{op:"set",path:"notes/n1",data:{a:1}}]' | cg_run)"
+check "clock-guard: ArtifactData with no url passes" '' "$(cgpay art "$cg_600" | jq -c '.tool_input.url=""' | cg_run)"
+check "clock-guard: db_write with no slug passes" '' "$(cgpay dbuuid "$cg_600" | jq -c 'del(.tool_input.slug)' | cg_run)"
+cg_r2="$tmp/cg-repo2"; mkdir -p "$cg_r2/.work/a"; git -C "$cg_r2" init -q; printf -- 'tracker: none (S task)\n' > "$cg_r2/.work/a/task.md"
+check "clock-guard: a repo whose only task has no tracker passes (ArtifactData)" '' "$(cgpay art "$cg_600" | jq -c --arg c "$cg_r2" '.cwd=$c' | cg_run)"
+check "clock-guard: a repo whose only task has no tracker passes (db_write by UUID)" '' "$(cgpay dbuuid "$cg_600" | jq -c --arg c "$cg_r2" '.cwd=$c' | cg_run)"
+cg_r3="$tmp/cg-repo3"; mkdir -p "$cg_r3"; git -C "$cg_r3" init -q
+check "clock-guard: a repo with no .work passes" '' "$(cgpay art "$cg_600" | jq -c --arg c "$cg_r3" '.cwd=$c' | cg_run)"
+skip_if_nosym
+cg_r4="$tmp/cg-repo4"; mkdir -p "$cg_r4/.work/a"; git -C "$cg_r4" init -q; cp "$cg_repo/.work/b/task.md" "$tmp/cg-real-task.md"; ln -s "$tmp/cg-real-task.md" "$cg_r4/.work/a/task.md"
+check "clock-guard: a symlinked task.md is not read" '' "$(cgpay art "$cg_600" | jq -c --arg c "$cg_r4" '.cwd=$c' | cg_run)"
+cgpay filerel "$cg_600" >/dev/null; ln -s "$cg_repo/d-rel.json" "$cg_repo/d-link.json"
+check "clock-guard: a symlinked file_path is not read" '' "$(cgpay filerel "$cg_600" | jq -c '.tool_input.file_path="d-link.json"' | cg_run)"
+skip_end
+check "clock-guard: Write to task.md passes" '' "$(jq -cn --arg c "$cg_repo" --arg t "$cg_600" '{tool_name:"Write",cwd:$c,tool_input:{file_path:".work/b/task.md",content:("closedAt "+$t)}}' | cg_run)"
+check "clock-guard: Write to notes.md passes" '' "$(jq -cn --arg c "$cg_repo" --arg t "$cg_600" '{tool_name:"Write",cwd:$c,tool_input:{file_path:".work/b/notes.md",content:("decisions.tsv "+$t)}}' | cg_run)"
+check "clock-guard: a Bash command without decisions.tsv passes" '' "$(jq -cn --arg c "$cg_repo" --arg t "$cg_600" '{tool_name:"Bash",cwd:$c,tool_input:{command:("echo "+$t)}}' | cg_run)"
+check "clock-guard: a computed time in an append passes" '' "$(jq -cn --arg c "$cg_repo" '{tool_name:"Bash",cwd:$c,tool_input:{command:"printf x\\n \"$(date -u +%FT%TZ)\" >> .work/b/decisions.tsv"}}' | cg_run)"
+check "clock-guard: KEEL_CLOCK_GUARD=off passes" '' "$(cgpay art "$cg_600" | KEEL_CLOCK_GUARD=off cg_run)"
+check "clock-guard: a payload that is not JSON passes" '' "$(printf 'ArtifactData decisions.tsv {not json' | cg_run)"
+check "clock-guard: month 13 is not a date and passes" '' "$(cgpay art "2099-13-01T00:00:00Z" | cg_run)"
+check "clock-guard: hour 25 is not a date and passes" '' "$(cgpay art "2099-01-01T25:00:00Z" | cg_run)"
+cg_mode=$(git -C "$HOOKS" ls-files -s -- clock-guard.sh 2>/dev/null | cut -c1-6)
+[ -n "$cg_mode" ] || cg_mode=$([ -x "$HOOKS/clock-guard.sh" ] && echo 100755)   # not committed yet: executable on disk
+check "clock-guard: the script is executable" '100755' "$cg_mode"
+
 # secrets-guard.sh and secrets-paste.sh have their own suite, which tests/secrets.test.sh also runs on
 # Windows. Its results count here.
 "$BASH" "$(dirname "$0")/secrets-hooks.test.sh" | tee "$tmp/secrets-hooks.out"
