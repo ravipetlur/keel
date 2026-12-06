@@ -15,6 +15,7 @@ keel is a small set of Markdown files and shell scripts. Changing it means editi
 | What counts as weakening a gate | the `patterns` list in `hooks/gate-guard.sh` |
 | What the secrets guard denies or asks about | `hooks/secrets-guard.sh` |
 | Which key formats the paste hook blocks | the pattern list at the end of `hooks/secrets-paste.sh` |
+| Which times a tracker or decision-log write may hold | `hooks/clock-guard.sh` (the exempt keys are in its `item_check`) |
 | Which events are logged, what the dispatch gate and Stop check require | `hooks/track.sh` (its `SYNC` list names the events that must reach the tracker) |
 | Lease length and claim rules | sections 4 and 5 of `skills/track/SKILL.md` |
 
