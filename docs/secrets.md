@@ -250,6 +250,7 @@ It matches well-known key formats: Anthropic, OpenAI, GitHub, AWS, Slack, Stripe
 | Total size | The Linux environment limit (128 KB) caps the combined size of the secrets that can be masked |
 | Background children | `run` waits for descendants that still hold stdout or stderr, so a program that daemonizes looks hung |
 | Supervisors | A supervisor that sends TERM only to `keel-secret`'s own PID waits for the child. Signal the process group instead |
+| Signals in setup and while output drains | `keel-secret` ignores INT for the whole of `run`, and the command still receives it. A TERM that lands during `run`'s own setup, before the command starts, is dropped and the command runs. After the command has exited, while `run` is still draining its output, INT and TERM are ignored and the command's own exit code stands. On macOS, `run` can return up to 0.2 s after its output ends |
 | Ctrl-C on Windows | Unverified. Git Bash emulates signals and process groups, and INT or TERM sent to a `run` hung in CI, so those tests are skipped there. Check it by hand |
 
 ## What was checked
