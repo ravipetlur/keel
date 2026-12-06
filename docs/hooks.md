@@ -10,12 +10,15 @@ Skills are instructions the model can drift from. Hooks are scripts that run eve
 |---|---|
 | `rm -rf /`, `rm -rf ~`, `rm -rf $HOME` | `git push --force` to any branch |
 | Force-push to `main` or `master` | `git reset --hard`, `git clean -f` |
+| A bare keelctl (not the absolute path `/usr/local/bin/keelctl`) | |
 | | `git branch -D`, `git checkout -- .`, `git restore .` |
 | | `--no-verify` |
 | | `DROP TABLE/DATABASE/SCHEMA`, `TRUNCATE TABLE` |
 | | `kubectl delete`, `terraform destroy`, `helm uninstall` |
 
 Commands like `rm -rf node_modules` or `git branch -d merged` pass through to Claude Code's normal permissions.
+
+The force-push and keelctl rules read each command of a chain on its own, not the whole line, through one shared reader (`hooks/lib/segments.sh`, also used by `track`; if it is missing, `careful` denies). Quoted text and heredoc bodies fed to `cat`, `git commit -F -` or `tee` are text, not commands. A command inside `bash -c '...'`, `ssh host '...'` or a heredoc fed to a shell is read too, up to 8 levels of nesting; deeper is denied. Git and keelctl are found wherever they sit in a segment, so `nice -n 5 git push -f origin main` is read, and so is a keelctl behind `timeout 10`. A push's flags are matched case-sensitively (a commit's `-F` is not a force). Push options are read as git reads them: bundles such as `-fu` and `-qd`, abbreviated long options such as `--de` and `--force-w`, and the values of `-o` and `--push-option` are skipped. Refspecs are read too (a destination is main only when it is exactly `main` or `master`, with `refs/heads/` or `heads/` stripped, so `feature/main` is a branch): `+src:main`, `+main` and a `+` push to `refs/heads/master` are force-pushes to main, and deleting main or master on a remote (`:main`, `--delete main`, `-d master`) is denied; a `+` push to another branch asks. A shell behind a wrapper (`timeout 10 bash -c '...'`) has its `-c` string read; a shell whose script comes from stdin, a here-string, a process substitution or a heredoc under a wrapper falls back to the old whole-line check for a force-push to main. A `&` right after `>` or `<` (`2>&1`) does not end a command; `&>f` does. A keelctl is denied unless it is exactly `/usr/local/bin/keelctl`: one found through `PATH` can lie about enrollment ([keeld](keeld.md)). A git subcommand computed at run time (`git $(...)`, a variable) asks, and a keelctl verb computed at run time is denied while the submit gate is armed. Wrapper options the reader does not model can hide a `cd` or a `-C` from the submit gate. An `env -S` string is read only in its plain forms (`-S 'cmd'`, `-S'cmd'`, `--split-string`); one with escape sequences (`\_`), an abbreviated `--split-string`, or an `-S` after another option's value can hide a command, as in [Secrets](secrets.md#known-limits). Other computed commands and arguments (variables, `$'...'`, `$(...)`, a script file on disk) are not read; for an enrolled project keeld is the boundary. Known false positive: an unquoted `echo git push -f origin main` reads as a push, and an echo of a keelctl verb as a keelctl call.
 
 This is string matching. It catches the common mistakes, including ones hidden in chains like `git commit -m "x" && rm -rf /`. It is not a security boundary, and a determined command can get past it.
 
@@ -50,7 +53,7 @@ If the agent is only pausing to ask you something, its second attempt to stop al
 
 ## track
 
-**Runs:** on every tool call, when a builder is dispatched or returns, and when a session starts, compacts, ends a turn, fails or ends. It is active only while a keel task is open.
+**Runs:** on every tool call, when a builder is dispatched or returns, before a `/usr/local/bin/keelctl submit`, and when a session starts, compacts, ends a turn, fails or ends. It is active only while a keel task is open.
 
 It keeps the tracker current without relying on the agent to remember. Everything it sees goes to `.work/<task>/events.jsonl`, and on top of that:
 
@@ -58,6 +61,8 @@ It keeps the tracker current without relying on the agent to remember. Everythin
 |---|---|
 | A builder is dispatched with `keel-unit: <id>` | Refuses the dispatch unless the unit's owner was written to the tracker since its last dispatch |
 | An untagged Sonnet builder is dispatched in build | Reminds the agent to tag the unit |
+| `/usr/local/bin/keelctl submit <manifest>`, in any command segment (spacing, quotes, `&&`, wrappers, `bash -c` all read) | The same owner gate, once per submit, on the unit id read from the manifest's `id:` line. A submit through any keelctl other than the exact path, or on a line with a shell whose script it cannot read (`... | bash`) that also mentions keelctl and submit, is denied while armed. A `cd`, `pushd`, `popd` or a wrapper's `-C`/`--chdir` before the submit also denies, and keelctl's output is trusted only when keelctl is the first word of the command. With the gate armed, a manifest it cannot read (a symlink, a missing file, a variable or substitution in the path, a `cd` before it) is denied with a note to submit by a plain path from the repo root |
+| keelctl's answers: `admitted`, a `status --task` line, `accepted`, only when the command is exactly one `/usr/local/bin/keelctl` call with the matching verb, keelctl its first word (an environment assignment, wrapper, pipe or chain logs nothing) | Log `unit.dispatched` (with the run id and `via: "keeld"`), `unit.returned` (Checked, DiffRejected, Killed or Accepted, once per dispatch) and `unit.committed` (with the commit and run). A commit that `accept` already logged is not logged again by the `git commit` check. When a submit's answer was not readable, the first later lone `status` line or `accepted` answer naming that run logs the `unit.dispatched` (with `from`), and an `Accepted` status line logs the commit when the accept answer was not read. On the gate: if the next owner record is written before any lone `status` or `accept` follows a chained submit, the recovered dispatch lands after that record and the next submit of the unit is refused until the owner is recorded again |
 | The agent tries to finish a turn | Blocks while board changes (dispatches, returns, commits, phase changes, counsel approval) have not reached the tracker, and names them |
 | A session starts, resumes or compacts | Tells the agent its session id, the open units with their leases, and what the tracker is missing |
 

@@ -38,8 +38,11 @@ All of these are written by `hooks/track.sh`. It is quiet when no keel task is o
 |---|---|---|
 | `unit.assigned` | `PostToolUse` on the tracker write | Opus writes a new owner to a task in the tracker: an `assignee` with an `assignedAt` the hook hasn't seen for that unit |
 | `unit.dispatched` | `PreToolUse` on the Agent tool | A builder is started with `keel-unit: <id>` in its brief |
+| `unit.dispatched` (`via: "keeld"`) | `PostToolUse` on Bash | `/usr/local/bin/keelctl submit` answered `admitted <run> <hash> <unit>`. The unit and run come from the answer. When that answer was not readable (the submit was chained to another command), the first later lone `status --task` line or `accepted` answer naming the run logs it instead, with `from: "status"` or `from: "accept"`; an `Accepted` status line also logs the commit when the accept answer was not read. Before it runs, `PreToolUse` applies the owner gate to the unit id in the manifest |
 | `unit.returned` | `SubagentStop` | The builder finishes. The unit comes from the `keel-unit:` line in the builder's brief (the first line of its own transcript), from its agent id once the dispatch result has named it, or from the `keel-unit:` line the builder ends its report with |
-| `unit.committed` | `PostToolUse` on `git commit` | The new commit carries a `Keel-Unit: <id>` trailer |
+| `unit.committed` | `PostToolUse` on `git commit` | The new commit carries a `Keel-Unit: <id>` trailer, and `accept` has not already logged it |
+| `unit.returned` (keeld) | `PostToolUse` on Bash | A `/usr/local/bin/keelctl status --task` line shows `Checked`, `DiffRejected`, `Killed` or `Accepted` for a unit, and none was logged since its last dispatch |
+| `unit.committed` (keeld) | `PostToolUse` on Bash | `/usr/local/bin/keelctl accept` answered `accepted <run> <sha> <unit>` (data: the commit and the run). `rechecking` and a refused accept log nothing |
 | `phase.changed` | `PostToolUse` on `task.md` | The `phase:` line changes |
 | `counsel.approved` | `PostToolUse` on `shape.md` or `task.md` | A `Counsel verdict: approved` line appears |
 | `tracker.write` | `PostToolUse` on the tracker write | Any write to this task's tracker |
@@ -51,6 +54,10 @@ All of these are written by `hooks/track.sh`. It is quiet when no keel task is o
 Some events are logged but don't change the board: dispatches and returns that carry no unit (`agent.dispatched`, `agent.returned`), commits with no trailer (`commit`), and tracker writes that were refused (`tracker.write_failed`).
 
 The unit id is the tracker's task document id, such as `m3-t02`. It travels in two places the model writes anyway: a `keel-unit: m3-t02` line in the builder brief, and a `Keel-Unit: m3-t02` trailer on the commit.
+
+## On a keeld project
+
+When units run through keeld ([keeld](keeld.md)) there is no builder to dispatch and no commit for Opus to make, so the same events come from keelctl's answers. A submit goes through the owner gate exactly like an Agent dispatch: the unit id is read from the manifest, and with the gate armed a submit with no owner written since its last dispatch is denied. The board follows `/usr/local/bin/keelctl status --task <slug>`: Admitted, Running and Returned are building, Checked (also while `rechecking`) is review, DiffRejected, a failed check or Killed is fixing once the unit is sent back, and Accepted is done with its commit. Use the tool's stdout: a response with no stdout (a background launch) logs nothing, so Keel waits in the foreground.
 
 ## The event log
 
