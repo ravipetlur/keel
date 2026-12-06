@@ -17,7 +17,7 @@ keeld is Linux only. Install it from a keeld build that the user running the age
 
 The result is `/usr/local/bin/keelctl`. keel calls it only by that absolute path. A keelctl found through `PATH` can lie about enrollment, so the `careful` hook denies a bare keelctl in any Bash command.
 
-Enrollment is refused when the user has passwordless sudo. That is deliberate: the approval prompts below are only worth anything if the agent cannot get root by itself.
+Enrollment is refused when the user has passwordless sudo or an empty password. That is deliberate: the approval prompts below are only worth anything if the agent cannot get root by itself and cannot answer the prompt without your password. The user needs no sudo at all: each prompt asks for that user's own password.
 
 ## Enroll and approve (your own commands)
 
