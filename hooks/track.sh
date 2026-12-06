@@ -205,6 +205,138 @@ tracker_write() { # a write to this task's tracker: log it, and any owner it rec
   emit tracker.write "" "$(printf '%s' "$docs" | jq -cR -s 'split("\n") | map(select(. != "")) | {docs: .}')"
 }
 
+commit_logged() { # sha: true when a unit.committed event already carries this commit
+  events | jq -es --arg s "$1" 'any(.[]; .type == "unit.committed" and ((.data.commit // "") as $c | $c != "" and ($s | startswith($c))))' >/dev/null 2>&1
+}
+
+# keeld mode: Keel drives units through /usr/local/bin/keelctl (see docs/keeld.md).
+KC=/usr/local/bin/keelctl
+deny() { jq -cn --arg r "$1" '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'; }
+
+manifest_id() { # manifest path as typed, repo root as the caller's cwd sees it: its top-level id, or nothing
+  local p=$1 f rel walk part
+  case $p in ''|*[\$\`\(\)\*\?\[\{\}\~\\]*) return 0 ;; esac
+  case $p in /*) f=$p ;; *) f="$cwd/$p" ;; esac
+  case $f in "$2"/*) ;; *) return 0 ;; esac
+  rel=${f#"$2"/}
+  case "/$rel/" in */../*|*/./*|*//*) return 0 ;; esac
+  walk=$2
+  local IFS=/
+  for part in $rel; do walk+="/$part"; [ -L "$walk" ] && return 0; done   # never follow a link
+  [ -f "$walk" ] || return 0
+  head -c 65536 "$walk" 2>/dev/null | sed -n 's/^id:[[:space:]]*//p' | head -n1 \
+    | sed -E "s/[[:space:]]+#.*\$//; s/[\"']//g; s/[[:space:]]+\$//" | grep -E '^[A-Za-z0-9_.-]+$'
+}
+
+# The shared command reader (lib/segments.sh), loaded only when a keelctl command needs it.
+load_segments() { . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/segments.sh" 2>/dev/null; }
+
+# submit_segment is called by walk_segments for each command of a line. A segment whose keelctl is exactly
+# $KC and whose first argument is submit passes the owner gate; the first refusal stops the walk.
+submit_segment() {
+  local i n=${#WA[@]} ki=-1 t unit="" reason v
+  case ${W0##*/} in cd|pushd|popd) SUB_CD=1 ;; esac
+  [ "$WCD" = 1 ] && SUB_CD=1   # a wrapper's -C, -D or --chdir
+  for ((i=0; i<n; i++)); do [ "${WA[i]##*/}" = keelctl ] && { ki=$i; break; }; done
+  [ "$ki" -ge 0 ] || return 0
+  if [ "${WA[ki]}" = "$KC" ]; then   # a verb computed when the command runs cannot be read
+    v=${WA[ki+1]:-}; [ -n "$v" ] || [ "$ki" -ne "$WI" ] || v='$'   # no verb after the command word
+    case $v in *'$'*|*'`'*|*'{'*)
+      SUB_REASON="[keel track] The keelctl verb is computed when the command runs, so the owner gate cannot read it. Write the verb plainly: $KC submit .work/<slug>/units/<unit>.yaml."
+      return 1 ;;
+    esac
+  fi
+  [ "${WA[ki+1]:-}" = submit ] || return 0
+  if [ "${WA[ki]}" != "$KC" ]; then
+    SUB_REASON="[keel track] A keelctl found through PATH or a relative path can lie about enrollment: submit with $KC exactly, by a plain path from the repo root."
+    return 1
+  fi
+  [ "$SUB_CD" = 1 ] || unit=$(manifest_id "${WA[ki+2]:-}" "$SUB_ROOT")
+  if [ -z "$unit" ]; then
+    SUB_REASON="[keel track] The unit id of this submit cannot be read, so the owner gate cannot check it. Submit by a plain path from the repo root: $KC submit .work/<slug>/units/<unit>.yaml, with no variable, substitution, cd or symlink in the path and the manifest a regular file with an id: line."
+    return 1
+  fi
+  if ! since_dispatch "$unit" unit.assigned; then
+    emit dispatch.refused "$unit"
+    SUB_REASON="[keel track] $unit has no owner recorded in the tracker since its last dispatch, so this submit is refused. Record the owner first: one ArtifactData update to tasks/$unit setting assignee {session: \"$sess\", agent: \"builder\", model}, assignedBy, a new assignedAt, leaseUntil and attempt (track skill, section 4). Then submit again. If the tracker already shows this owner, the hook could not see the write: tell the user, and set KEEL_TRACK_GATE=off to turn the gate off."
+    return 1
+  fi
+  return 0
+}
+
+pre_bash() { # every keelctl submit in the command passes the same owner gate as an Agent dispatch
+  local cmd cs pfx
+  cmd=$(field '.tool_input.command')
+  cs=$(printf '%s' "$cmd" | tr -d "'\"\\\\\$")   # without quotes, backslashes or $, as the reader sees it
+  case $cs in *keelctl*) ;; *) return 0 ;; esac
+  armed || return 0
+  if ! load_segments; then
+    deny "[keel track] hooks/lib/segments.sh is missing, so the owner gate cannot read this command. Reinstall the keel plugin."; return 0
+  fi
+  pfx=$(git -C "$cwd" rev-parse --show-prefix 2>/dev/null); pfx=${pfx%/}
+  SUB_ROOT=$cwd; [ -z "$pfx" ] || SUB_ROOT=${cwd%"/$pfx"}
+  SUB_CD=0; SUB_REASON=""
+  walk_segments "$cmd" submit_segment
+  [ "$SHELL_OPAQUE" = 1 ] && [ -z "$SUB_REASON" ] && SUB_REASON="[keel track] This command runs a shell whose script the hook cannot read, and it mentions a keelctl submit, so the owner gate cannot check it. Submit by a plain path from the repo root: $KC submit .work/<slug>/units/<unit>.yaml, run directly, not through a pipe, here-string or other shell."
+  [ "$WALK_DEEP" = 1 ] && [ -z "$SUB_REASON" ] && SUB_REASON="[keel track] This command nests shells too deeply for the owner gate to read it. Submit by a plain path from the repo root: $KC submit .work/<slug>/units/<unit>.yaml."
+  [ -z "$SUB_REASON" ] || deny "$SUB_REASON"
+  return 0
+}
+
+recover_dispatch() { # unit, run, source: log the dispatch of a run keeld admitted when its submit answer was not read
+  events | jq -es --arg r "$2" 'any(.[]; .type == "unit.dispatched" and .data.run == $r)' >/dev/null 2>&1 && return 0
+  emit unit.dispatched "$1" "$(jq -cn --arg r "$2" --arg f "$3" '{run:$r, via:"keeld", from:$f}')"
+}
+
+keelctl_post() { # what keelctl printed: an admitted submit, a status poll, an accepted run
+  local cmd cs out line run sha unit re segs seg verb state
+  cmd=$(field '.tool_input.command')
+  cs=$(printf '%s' "$cmd" | tr -d "'\"\\\\\$")
+  case $cs in *keelctl*) ;; *) return 0 ;; esac
+  out=$(field '.tool_response | if type == "object" then .stdout else empty end')
+  [ -n "$out" ] || return 0
+  load_segments || return 0
+  # Only a command that is exactly one keelctl call (environment assignments allowed) vouches for its output.
+  segs=$(printf '%s' "$cmd" | awk "$SPLIT_AWK"); seg=${segs%$'\x1e'}
+  case $seg in ''|*$'\x1e'*|*$'\x04'*) return 0 ;; esac
+  cmd_words "$seg" || return 0
+  [ "$WI" = 0 ] && [ "$W0" = "$KC" ] || return 0   # nothing before it: an assignment such as LD_PRELOAD could print the lines
+  verb=${WA[WI+1]:-}
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    case $line in
+      "admitted "*)
+        [ "$verb" = submit ] || continue
+        read -r _ run _ unit _ <<< "$line"
+        printf '%s' "$unit" | grep -Eq '^[A-Za-z0-9_.-]+$' || continue
+        emit unit.dispatched "$unit" "$(jq -cn --arg r "$run" '{run:$r, via:"keeld"}')" ;;
+      "accepted "*)
+        [ "$verb" = accept ] || continue
+        re='^accepted ([^ ]+) ([0-9a-f]{7,64}) ([A-Za-z0-9_.-]+)$'
+        [[ $line =~ $re ]] || continue
+        run=${BASH_REMATCH[1]}; sha=${BASH_REMATCH[2]}; unit=${BASH_REMATCH[3]}
+        commit_logged "$sha" && continue
+        recover_dispatch "$unit" "$run" accept
+        emit unit.committed "$unit" "$(jq -cn --arg c "$sha" --arg r "$run" '{commit:$c, run:$r}')" ;;
+      *)
+        [ "$verb" = status ] || continue
+        re='^([A-Za-z0-9_.-]+) a[0-9]+ ([A-Za-z0-9_.-]+) (Admitted|Running|Returned|DiffRejected|Checked|Accepted|Killed|Superseded)( |$)'
+        [[ $line =~ $re ]] || continue
+        unit=${BASH_REMATCH[1]}; run=${BASH_REMATCH[2]}; state=${BASH_REMATCH[3]}; sha=""
+        # An Accepted line names its commit; one already logged means the whole run was logged by other means.
+        if [ "$state" = Accepted ] && [[ $line =~ \ commit\ ([0-9a-f]{7,64})$ ]]; then
+          sha=${BASH_REMATCH[1]}; ! commit_logged "$sha" || continue
+        fi
+        # An Accepted line without a commit recovers nothing: a dispatch from it would leave the unit open for good.
+        if [ "$state" != Accepted ] || [ -n "$sha" ]; then recover_dispatch "$unit" "$run" status; fi
+        case $state in DiffRejected|Checked|Accepted|Killed)
+          since_dispatch "$unit" unit.returned || since_dispatch "$unit" unit.committed || emit unit.returned "$unit" ;;
+        esac
+        [ -z "$sha" ] || emit unit.committed "$unit" "$(jq -cn --arg c "$sha" --arg r "$run" '{commit:$c, run:$r}')" ;;
+    esac
+  done <<< "$out"
+}
+
 commit_check() { # a new commit; Keel-Unit trailers name the units it completes
   printf '%s' "$(field '.tool_input.command')" | grep -Eq 'git([[:space:]]+-[cC][[:space:]]+[^[:space:]]+)*[[:space:]]+commit([[:space:]]|$)' || return 0
   local line sha units subj data u
@@ -212,6 +344,7 @@ commit_check() { # a new commit; Keel-Unit trailers name the units it completes
   IFS=$'\x1f' read -r sha units subj <<< "$line"
   [ -n "$sha" ] && [ "$sha" != "$(cat "$st/last-commit" 2>/dev/null)" ] || return 0
   put "$st/last-commit" "$sha"
+  commit_logged "$sha" && return 0   # keeld's accept already logged it (an autoMerge fast-forward lands here too)
   data=$(jq -cn --arg c "${sha:0:12}" --arg s "${subj:0:120}" '{commit:$c, subject:$s}')
   if [ -z "$units" ]; then emit commit "" "$data"; return 0; fi
   printf '%s\n' "$units" | tr ',' '\n' | while read -r u; do [ -z "$u" ] || emit unit.committed "$u" "$data"; done
@@ -266,13 +399,13 @@ stop_check() {
 
 case "$event" in
   PreToolUse)
-    case "$tool" in Agent|Task) pre_agent ;; esac ;;
+    case "$tool" in Agent|Task) pre_agent ;; Bash) pre_bash ;; esac ;;
   PostToolUse)
     beat
     case "$tool" in
       ArtifactData) tracker_write ;;
       Agent|Task) agent_post ;;
-      Bash) commit_check; check_files ;;
+      Bash) keelctl_post; commit_check; check_files ;;
       Edit|Write|MultiEdit|NotebookEdit) check_files ;;
     esac ;;
   SubagentStop) sub_stop ;;

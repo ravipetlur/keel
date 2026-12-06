@@ -49,4 +49,8 @@ Run `../review/SKILL.md` on the diff. Fix each verified finding, re-run the chec
 
 If the change claims a performance or cost result: a baseline and an after measurement, repeated runs, the variance, and what limits the number. Save to `evidence/bench.txt`.
 
+## 6. keeld mode
+
+If the task ran through keeld, the evidence folder also gets the proof of who committed: save the output of `/usr/local/bin/keelctl verify --range <task base>..refs/keel/<slug>` as `evidence/keeld-verify.txt` (run `/usr/local/bin/keelctl fetch --task <slug>` first so the ref exists), and the output of `/usr/local/bin/keelctl verify log` as `evidence/keeld-log.txt`. The range must answer `ok <n> commits`.
+
 Then set `phase: ship` and continue with `../ship/SKILL.md`.
