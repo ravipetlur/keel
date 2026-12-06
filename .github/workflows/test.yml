@@ -2,6 +2,9 @@ name: test
 on: [push, pull_request]
 jobs:
   test:
+    # A Windows job takes 17 to 21 minutes, macOS and Linux about 3. A hang fails the job instead of
+    # running for GitHub's 6-hour default.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

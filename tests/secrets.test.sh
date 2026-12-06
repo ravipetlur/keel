@@ -438,6 +438,15 @@ for os in macos linux windows; do
   check "$os: run stray arg by position" "unexpected argument #3" "$out"
   printf 'in\n' | ks "$r" run --only API_KEY -- cat >"$tmp/run.out" 2>&1
   check "$os: run passes stdin through" "^in$" "$(cat "$tmp/run.out")"
+  # the command keeps the descriptors the caller passed, whichever numbers keel-secret uses inside
+  printf 'from fd 3\n' > "$tmp/fd3-$os"; : > "$tmp/fd7-$os"
+  cap ks "$r" run --only API_KEY -- sh -c 'cat <&3' 3<"$tmp/fd3-$os"
+  check "$os: run command reads the caller's fd 3" "^from fd 3$" "$out"
+  cap ks "$r" run --only API_KEY -- sh -c 'echo x >&7' 7>"$tmp/fd7-$os"
+  check "$os: run command writes the caller's fd 7" "^x$" "$(cat "$tmp/fd7-$os")"
+  cap ks "$r" run --only API_KEY -- sh -c 'cat <&3; echo y >&9' 3<"$tmp/fd3-$os" 4<&3 5<&3 6<&3 7<&3 8<&3 9>"$tmp/fd7-$os"
+  check "$os: run command keeps the caller's fds 3 to 9" "^from fd 3$" "$out"
+  check "$os: run command writes the caller's fd 9" "^y$" "$(cat "$tmp/fd7-$os")"
   rtd="$tmp/rt-$os"
   (cd "$r" && TMPDIR="$rtd" "$ROOT/bin/keel-secret" run --only API_KEY -- true) >/dev/null 2>&1
   check_rc "$os: run success exit 0" "0" "$?"
@@ -1186,6 +1195,53 @@ for v in "$V1" "$V2" "$V3" "$V4" "$LONGA" "$LONGU" "$long" "$fit" "$over" "$fitu
 done
 case "$seen" in *LEAKEDPART*|*RESTOFSECRET*|*SENTINEL*|*deadbeef00112233*|*keel-b64:*) leaked=leak ;; esac
 check "no leak: all captured output" "" "$leaked"
+
+# INT or TERM sent over and over while run starts up, as soon as its fifos exist (Ctrl-C pressed more than
+# once, a supervisor that repeats TERM). The race does not depend on the backend, so this runs once, not
+# per OS. The child is `sleep 30` so the burst always reaches it and the exit code is the signal's.
+# burst SIG sets bcodes (one word per try: its exit code, or hung, or nofifo) and bleft (tries that left a
+# keel-run.* dir). It stops at the first hung try (each costs gwait), and KILLs what is left of its group.
+# Spinning without sleep matters: only that reaches the window between mkfifo and the child's open.
+export KEEL_SECRET_OS=windows KEEL_FAKE_STORE="$tmp/store-burst"   # a fake store of its own
+br="$tmp/burst-proj"; git init -q "$br"; capin "$V1" ks "$br" set API_KEY --stdin
+bsec=10; [ -n "${CI:-}" ] && bsec=30   # seconds: for the fifo to appear, and for the burst to end the run
+burst() {
+  local sig=$1 n bt
+  bcodes=; bleft=0
+  [ -n "$skipwhy" ] && return 0
+  for n in $(seq 12); do
+    bt="$tmp/burst-$sig-$n"; mkdir -p "$bt"
+    ( set -m
+      ( cd "$br" && TMPDIR="$bt" exec "$ROOT/bin/keel-secret" run --only API_KEY -- sleep 30 ) </dev/null >/dev/null 2>"$bt/err" &
+      rpid=$!
+      dl=$((SECONDS+bsec))
+      until [ -p "$bt"/keel-run.*/out ] || [ "$SECONDS" -ge "$dl" ]; do :; done
+      if [ -p "$bt"/keel-run.*/out ]; then
+        dl=$((SECONDS+bsec))
+        while kill -0 -- "-$rpid" 2>/dev/null && [ "$SECONDS" -lt "$dl" ]; do kill -"$sig" -- "-$rpid" 2>/dev/null; done
+        for _ in $(seq "$gwait"); do kill -0 -- "-$rpid" 2>/dev/null || break; sleep 0.1; done
+        if kill -0 -- "-$rpid" 2>/dev/null; then kill -KILL -- "-$rpid" 2>/dev/null; echo hung > "$bt/rc"
+        else wait "$rpid" 2>/dev/null; echo $? > "$bt/rc"; fi
+      else
+        kill -KILL -- "-$rpid" 2>/dev/null; echo nofifo > "$bt/rc"
+      fi )
+    bcodes="$bcodes $(cat "$bt/rc")"
+    [ -n "$(ls -d "$bt"/keel-run.* 2>/dev/null)" ] && bleft=$((bleft+1))
+    case "$bcodes" in *hung*) break ;; esac
+  done
+  bcodes="${bcodes# }"
+}
+skip_if_win "Git Bash: INT and TERM to a run hang there in CI, and signals are emulated"
+for sig in INT TERM; do
+  [ "$sig" = INT ] && want=130 || want=143
+  burst "$sig"
+  check "burst $sig at startup: no try hung" "" "$(printf '%s' "$bcodes" | grep -o -e hung -e nofifo | head -n 1)"
+  check "burst $sig at startup: every exit code is $want" "^$want\( $want\)*\$" "$bcodes"
+  check_rc "burst $sig at startup: no temp dir left behind" "0" "$bleft"
+  # bash 3.2 prints its own run_pending_traps warning here under TERM; only keel's message counts
+  check "burst $sig at startup: no try printed output masking failed" "" "$(cat "$tmp"/burst-"$sig"-*/err 2>/dev/null | grep 'output masking failed')"
+done
+skip_end
 
 # The secrets hooks' checks have their own suite, which tests/hooks.test.sh runs. The workflow runs
 # that only on macOS and Linux, so on Windows this suite runs them (KEEL_TEST_HOOKS=1: anywhere).
