@@ -17,7 +17,7 @@ You don't have to remember when to update it. keel's `track` hook records every 
 2. Load the `artifact-design` and `artifact-capabilities` skills before publishing. The template already follows the page contract.
 3. Publish with `icon: "chart"`, a one-sentence `description`, `pin: true`, and the `db` capability (viewers read, only the owner writes; take the exact rule syntax from `artifact-capabilities`). Republish the same file path later to keep the URL.
 4. Add `tracker: <url>` to the frontmatter of `.work/<slug>/task.md`. Later sessions on the same task update that page, never a new one.
-5. Seed the database with one `ArtifactData` batch (shapes in section 2): `project/info` with `roles`, one milestone per phase of the task's flow with planned dates, `status/current` (with `session`), `status/activity`, `status/usage` if a budget is known, and any `asks`. This first write is what arms the hook's dispatch gate and Stop check for the task.
+5. Seed the database with one batch (`ArtifactData`, or the claude-artifacts MCP's `db_write`; shapes in section 2): `project/info` with `roles`, one milestone per phase of the task's flow with planned dates, `status/current` (with `session`), `status/activity`, `status/usage` if a budget is known, and any `asks`. This first write is what arms the hook's dispatch gate and Stop check for the task.
 
 **What the page shows.** A dark agent console laid out as a kanban board, with no sprints. The page reads the role from `who`: Opus is shown as **Planner**, Fable as **Counsel**, Sonnet as **Executor**. Lanes come from each task row:
 
@@ -62,7 +62,7 @@ Times are UTC ISO strings from `date -u +%FT%TZ`. A `planned*` field is set once
 | Ship | "PR open", "CI green" (Opus) |
 | Learn | "Lessons recorded" (Opus) |
 
-## 4. Update at every state change (one batch per change, read first, pass `if_version`)
+## 4. Update at every state change (one batch per change, read first, pass `if_version`; `ifVersion` in a `db_write` op)
 
 | When | Writes |
 |---|---|
@@ -83,7 +83,7 @@ Times are UTC ISO strings from `date -u +%FT%TZ`. A `planned*` field is set once
 
 Use plain words that name what the user sees. No commit hashes, file paths or internal ids in notes.
 
-Write the owner inline in `data`, not through `file_path`, so the hook can see it. The hook counts a write as a new owner only when it carries `assignee` and an `assignedAt` it hasn't seen for that unit. Any write to the tracker counts as a sync for the Stop check, so put everything the hook listed into one batch.
+Write the owner inline in `data`, not through `file_path`, so the hook can see it, with `ArtifactData` or `db_write`. The hook counts a write as a new owner only when it carries `assignee` and an `assignedAt` it hasn't seen for that unit. Any write to the tracker counts as a sync for the Stop check, so put everything the hook listed into one batch.
 
 ## 5. Claims (pull, when the owner is gone)
 

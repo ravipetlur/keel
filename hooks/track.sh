@@ -131,7 +131,7 @@ pre_agent() {
   if [ -z "$unit" ]; then emit agent.dispatched "" "$data"; return 0; fi
   if armed && ! since_dispatch "$unit" unit.assigned; then
     emit dispatch.refused "$unit"
-    reason="[keel track] $unit has no owner recorded in the tracker since its last dispatch, so this dispatch is refused. Record the owner first: one ArtifactData update to tasks/$unit setting assignee {session: \"$sess\", agent: \"builder\", model}, assignedBy, a new assignedAt, leaseUntil and attempt (track skill, section 4). Then dispatch again. If the tracker already shows this owner, the hook could not see the write: tell the user, and set KEEL_TRACK_GATE=off to turn the gate off."
+    reason="[keel track] $unit has no owner recorded in the tracker since its last dispatch, so this dispatch is refused. Record the owner first: one tracker write to tasks/$unit (an ArtifactData update or a db_write op) setting assignee {session: \"$sess\", agent: \"builder\", model}, assignedBy, a new assignedAt, leaseUntil and attempt (track skill, section 4). Then dispatch again. If the tracker already shows this owner, the hook could not see the write: tell the user, and set KEEL_TRACK_GATE=off to turn the gate off."
     jq -cn --arg r "$reason" '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}'
     return 0
   fi
@@ -175,16 +175,25 @@ sub_stop() {
 
 tracker_write() { # a write to this task's tracker: log it, and any owner it records
   [ -n "$tracker_id" ] || return 0
-  [ "$(art_id "$(field '.tool_input.url')")" = "$tracker_id" ] || return 0
-  case "$(field '.tool_input.action')" in set|update|str_replace|delete|batch) ;; *) return 0 ;; esac
-  local resp; resp=$(field '.tool_response | if type == "string" then . else tojson end')
-  if printf '%s' "${resp:0:300}" | grep -qiE '(wrote|writes|written) nothing|nothing (was |is )?written|not written|(write|writes|batch)( was| is)? refused|refused until'; then
-    emit tracker.write_failed ""
-    return 0
+  local resp db=false
+  case "$tool" in mcp__*__db_write) db=true ;; esac
+  if [ "$db" = true ]; then
+    # A db_write has no url in its input. It counts only when its answer parses and its top-level url is the tracker.
+    [ "$(art_id "$(field '(.tool_response | if type == "string" then (fromjson? // null) elif type == "array" then (map(.text? // "") | join("") | fromjson? // null) else . end) | if type == "object" and (.url | type) == "string" then .url else empty end')")" = "$tracker_id" ] || return 0
+  else
+    [ "$(art_id "$(field '.tool_input.url')")" = "$tracker_id" ] || return 0
+    case "$(field '.tool_input.action')" in set|update|str_replace|delete|batch) ;; *) return 0 ;; esac
+    resp=$(field '.tool_response | if type == "string" then . else tojson end')
+    if printf '%s' "${resp:0:300}" | grep -qiE '(wrote|writes|written) nothing|nothing (was |is )?written|not written|(write|writes|batch)( was| is)? refused|refused until'; then
+      emit tracker.write_failed ""
+      return 0
+    fi
   fi
   local entries docs="" coll doc op has lease by at fp
-  entries=$(printf '%s' "$input" | jq -r '.tool_input as $t
-    | (if $t.action == "batch" then ($t.writes // []) else [{op: $t.action, collection: $t.collection, doc_id: $t.doc_id, data: $t.data, file_path: $t.file_path}] end)[]
+  entries=$(printf '%s' "$input" | jq -r --argjson db "$db" '.tool_input as $t
+    | (if $db then [$t.ops[]? | (.path // "" | capture("^(?<c>[^/]*)/?(?<d>.*)$")) as $p | {op: .op, collection: $p.c, doc_id: $p.d, data: .data}]
+       elif $t.action == "batch" then ($t.writes // [])
+       else [{op: $t.action, collection: $t.collection, doc_id: $t.doc_id, data: $t.data, file_path: $t.file_path}] end)[]
     | [.collection, .doc_id, .op,
        (if .data.assignee != null and ((.data.assignee | type) != "object" or .data.assignee.__delete__ != true) then "1" else "0" end),
        .data.leaseUntil, .data.assignedBy, .data.assignedAt, .file_path]
@@ -196,7 +205,7 @@ tracker_write() { # a write to this task's tracker: log it, and any owner it rec
       IFS=$'\x1f' read -r has lease by at <<< "$(jq -r '[(if .assignee != null then "1" else "0" end), .leaseUntil, .assignedBy, .assignedAt] | map(if . == null then "" else tostring end) | join("\u001f")' "$fp" 2>/dev/null)"
     fi
     # A new owner is an assignee with a new assignedAt; a lease extension or a resent assignee is not.
-    if [ "$coll" = tasks ] && [ "$has" = 1 ] && [ -n "$at" ] && { [ "$op" = set ] || [ "$op" = update ]; } \
+    if [ "$coll" = tasks ] && [ "$has" = 1 ] && [ -n "$at" ] && { [ "$op" = set ] || [ "$op" = update ] || [ "$op" = merge ]; } \
        && [ "$at" != "$(cat "$st/assigned-$(safe "$doc")" 2>/dev/null)" ]; then
       put "$st/assigned-$(safe "$doc")" "$at"
       emit unit.assigned "$doc" "$(jq -cn --arg l "$lease" --arg b "$by" --arg w "$at" '{assignedAt:$w} + (if $l == "" then {} else {leaseUntil:$l} end) + (if $b == "" then {} else {by:$b} end)')"
@@ -258,7 +267,7 @@ submit_segment() {
   fi
   if ! since_dispatch "$unit" unit.assigned; then
     emit dispatch.refused "$unit"
-    SUB_REASON="[keel track] $unit has no owner recorded in the tracker since its last dispatch, so this submit is refused. Record the owner first: one ArtifactData update to tasks/$unit setting assignee {session: \"$sess\", agent: \"builder\", model}, assignedBy, a new assignedAt, leaseUntil and attempt (track skill, section 4). Then submit again. If the tracker already shows this owner, the hook could not see the write: tell the user, and set KEEL_TRACK_GATE=off to turn the gate off."
+    SUB_REASON="[keel track] $unit has no owner recorded in the tracker since its last dispatch, so this submit is refused. Record the owner first: one tracker write to tasks/$unit (an ArtifactData update or a db_write op) setting assignee {session: \"$sess\", agent: \"builder\", model}, assignedBy, a new assignedAt, leaseUntil and attempt (track skill, section 4). Then submit again. If the tracker already shows this owner, the hook could not see the write: tell the user, and set KEEL_TRACK_GATE=off to turn the gate off."
     return 1
   fi
   return 0
@@ -393,7 +402,7 @@ stop_check() {
   armed || return 0
   local list
   list=$(unsynced); [ -n "$list" ] || return 0
-  jq -cn --arg r "[keel track] The tracker is $(changes "$list") behind: $(summary "$list"). Write them to the tracker now (track skill, section 4, one ArtifactData batch), then finish. If you are only pausing to ask the user something, say so and stop again; a second stop is let through." \
+  jq -cn --arg r "[keel track] The tracker is $(changes "$list") behind: $(summary "$list"). Write them to the tracker now (track skill, section 4, one tracker batch), then finish. If you are only pausing to ask the user something, say so and stop again; a second stop is let through." \
     '{decision:"block", reason:$r}'
 }
 
@@ -403,7 +412,7 @@ case "$event" in
   PostToolUse)
     beat
     case "$tool" in
-      ArtifactData) tracker_write ;;
+      ArtifactData|mcp__*__db_write) tracker_write ;;
       Agent|Task) agent_post ;;
       Bash) keelctl_post; commit_check; check_files ;;
       Edit|Write|MultiEdit|NotebookEdit) check_files ;;

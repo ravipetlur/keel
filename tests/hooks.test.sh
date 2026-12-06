@@ -811,6 +811,78 @@ cg_mode=$(git -C "$HOOKS" ls-files -s -- clock-guard.sh 2>/dev/null | cut -c1-6)
 [ -n "$cg_mode" ] || cg_mode=$([ -x "$HOOKS/clock-guard.sh" ] && echo 100755)   # not committed yet: executable on disk
 check "clock-guard: the script is executable" '100755' "$cg_mode"
 
+# track.sh reads tracker writes made with the claude-artifacts MCP db_write, by the url in its answer
+db_repo="$tmp/db"; mkdir -p "$db_repo/.work/t5"; git -C "$db_repo" init -q
+printf 'x\n' > "$db_repo/f"; git -C "$db_repo" add . && git -C "$db_repo" -c user.email=t@t -c user.name=t commit -qm init
+DURL="https://claude.ai/artifact/trkdb1"; DLOG="$db_repo/.work/t5/events.jsonl"
+printf 't5\n' > "$db_repo/.work/current"
+printf -- '---\nsize: M\nphase: build\ntracker: %s\n---\n# goal\n' "$DURL" > "$db_repo/.work/t5/task.md"
+dtrk() { # hook event, extra payload fields (JSON object)
+  local x=${2:-}; [ -n "$x" ] || x='{}'
+  jq -cn --arg d "$db_repo" --arg e "$1" --argjson x "$x" '{hook_event_name:$e, cwd:$d, session_id:"sess1234abcd"} + $x' | "$HOOKS/track.sh"
+}
+dev() { grep -c -- "$1" "$DLOG" 2>/dev/null; }
+ddispatch() { dtrk PreToolUse "$(jq -cn --arg u "$1" '{tool_name:"Agent", tool_input:{prompt:"Build it.\nkeel-unit: \($u)\n", model:"sonnet", description:"build"}}')"; }
+dans() { jq -cn --arg u "${1:-$DURL}" '{results:[{version:3}], slug:"0b7c3d1e-aaaa-4bbb-8ccc-123456789abc", url:$u}'; }   # the real success answer
+dtext() { dans "$@" | jq -c 'tojson'; }   # the answer as the string a transcript shows
+dwrite() { # ops (JSON array), answer (a JSON value: the string, an array of blocks, or an object), [tool name], [slug]
+  dtrk PostToolUse "$(jq -cn --argjson o "$1" --argjson r "$2" --arg t "${3:-mcp__claude-artifacts__db_write}" --arg s "${4:-trkdb1}" \
+    '{tool_name:$t, tool_input:{slug:$s, ops:$o}, tool_response:$r}')"
+}
+downer() { # unit, assignedAt, [op]
+  jq -cn --arg u "$1" --arg at "$2" --arg op "${3:-update}" '{op:$op, path:"tasks/\($u)", ifVersion:3, data:{status:"building", assignee:{session:"sess1234", agent:"builder", model:"Sonnet 5.5"}, assignedAt:$at, leaseUntil:"2099-01-01T00:00:00Z", assignedBy:"main"}}'
+}
+dtrk SessionStart '{"source":"startup"}' >/dev/null
+check "db_write: not armed before a write" ''             "$(ddispatch u9)"
+dwrite "[$(downer u8 a8)]" "$(dtext https://claude.ai/artifact/other)" >/dev/null
+check "db_write: another artifact's url logs nothing" '0' "$(dev '"type":"tracker.write"')"
+dwrite "[$(downer u8 a8)]" "$(dans | jq -c 'del(.url) | tojson')" >/dev/null
+check "db_write: an answer with no url logs nothing" '0'  "$(dev '"type":"tracker.write"')"
+dwrite "[$(downer u8 a8)]" '"Error: {\"error\":{\"code\":\"version_mismatch\",\"message\":\"nothing was written\"}}"' >/dev/null
+check "db_write: an answer that is not JSON logs nothing" '0' "$(dev '"type":"tracker.write"')"
+dwrite "[$(downer u8 a8)]" "$(jq -cn --arg u "$DURL" '{results:[{url:$u}], note:{url:$u}} | tojson')" >/dev/null
+check "db_write: a url only nested logs nothing" '0'      "$(dev '"type":"tracker.write"')"
+dwrite "[$(downer u8 a8)]" 'null' >/dev/null; dwrite "[$(downer u8 a8)]" "$(jq -cn --arg u "$DURL" '{url:[$u]}')" >/dev/null
+check "db_write: no answer, or a url that is not a string, logs nothing" '0' "$(dev '"type":"tracker.write"')"
+check "db_write: still not armed"        ''               "$(ddispatch u9)"
+check "db_write: nothing assigned from the cases above" '0' "$(dev '"type":"unit.assigned"')"
+
+dwrite "[$(downer u1 a1)]" "$(dtext)" >/dev/null
+check "db_write: a counted write logs tracker.write" '1'  "$(dev '"type":"tracker.write","session":"sess1234","agent":"main","data":{"docs":\["tasks/u1"\]}')"
+check "db_write: its owner logs unit.assigned" '1'        "$(dev '"type":"unit.assigned","session":"sess1234","agent":"main","unit":"u1","data":{"assignedAt":"a1","leaseUntil":"2099-01-01T00:00:00Z","by":"main"}')"
+check "db_write: armed, an owned unit passes" ''          "$(ddispatch u1)"
+check "db_write: armed, an unowned unit is refused" '"deny"' "$(ddispatch u2)"
+check "db_write: the refusal names db_write" 'a db_write op' "$(ddispatch u2)"
+dwrite "[$(downer u3 a3)]" "$(dtext)" "mcp__claude-artifacts__db_write" "0b7c3d1e-aaaa-4bbb-8ccc-123456789abc" >/dev/null
+check "db_write: a UUID slug counts"     ''               "$(ddispatch u3)"
+dwrite "[$(downer u4 a4)]" "$(dans | jq -c '[{type:"text", text:tojson}]')" >/dev/null
+check "db_write: an answer of text blocks counts" ''      "$(ddispatch u4)"
+dwrite "[$(downer u5 a5)]" "$(dans)" >/dev/null
+check "db_write: an answer that is an object counts" ''   "$(ddispatch u5)"
+dwrite "[$(downer u6 a6 set), $(downer u7 a7 merge), {\"op\":\"set\", \"path\":\"status/current\", \"data\":{\"headline\":\"x\"}}]" "$(dtext)" >/dev/null
+check "db_write: a multi-op call: both owners count" ''   "$(ddispatch u6; ddispatch u7)"
+check "db_write: a multi-op call lists every doc" '1'     "$(dev '"data":{"docs":\["tasks/u6","tasks/u7","status/current"\]}')"
+dwrite "[$(downer u10 a10 merge)]" "$(dtext)" >/dev/null
+check "db_write: a merge owner counts"   ''               "$(ddispatch u10)"
+dwrite '[{"op":"delete","path":"tasks/u11"}]' "$(dtext)" >/dev/null
+check "db_write: a delete is listed, with no owner" '1'   "$(dev '"data":{"docs":\["tasks/u11"\]}')"
+check "db_write: a delete assigns nobody" '0'             "$(dev '"unit":"u11"')"
+dwrite "[$(downer u10 a10 merge)]" "$(dtext)" >/dev/null
+check "db_write: a resent assignedAt is not a new owner" '"deny"' "$(ddispatch u10)"
+dwrite "[$(downer u12 a12)]" "$(dtext)" "mcp__plugin_x_claude-artifacts__db_write" >/dev/null
+check "db_write: a server-prefixed tool name counts" ''   "$(ddispatch u12)"
+
+check "db_write: stop blocked after a board change" 'board change' "$(dtrk Stop '{"stop_hook_active":false}')"
+check "db_write: the stop reason names the batch" 'one tracker batch' "$(dtrk Stop '{"stop_hook_active":false}')"
+dwrite '[{"op":"update","path":"status/current","data":{"headline":"y"}}]' "$(dtext)" >/dev/null
+check "db_write: a db_write sync clears the stop" ''      "$(dtrk Stop '{"stop_hook_active":false}')"
+
+kmf $M/kdb1.yaml kdb1
+check "db_write keeld: no owner, submit denied" 'no owner recorded' "$(kpre "$KC submit $M/kdb1.yaml")"
+ktrk PostToolUse "$(jq -cn --argjson o "[$(downer kdb1 akdb1)]" --argjson r "$(dtext "$KURL")" \
+  '{tool_name:"mcp__claude-artifacts__db_write", tool_input:{slug:"kd1", ops:$o}, tool_response:$r}')" >/dev/null
+check "db_write keeld: an owner written by db_write lets submit through" '' "$(kpre "$KC submit $M/kdb1.yaml")"
+
 # secrets-guard.sh and secrets-paste.sh have their own suite, which tests/secrets.test.sh also runs on
 # Windows. Its results count here.
 "$BASH" "$(dirname "$0")/secrets-hooks.test.sh" | tee "$tmp/secrets-hooks.out"

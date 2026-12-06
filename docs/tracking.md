@@ -169,7 +169,7 @@ One row per assignment in `assignments/<id>-a<N>`, for the history: `unit`, `att
 | Opus hits a usage limit | Cards keep their last state, then turn to "no signal" as leases run out; the header warns the tracker hasn't been synced | The same session after the limit resets, or another session, claims the stalled units (pull) |
 | Two sessions claim the same unit | One claim succeeds | The `if_version` pin refuses the second write |
 | A unit stalls twice | Red card, "blocked on you" | You decide what happens next |
-| The tracker write isn't visible to hooks | Nothing is blocked | The gate and the Stop check only arm after the hook has seen at least one tracker write in the task; until then events are logged and nothing is refused |
+| The tracker write isn't visible to hooks (neither `ArtifactData` nor `db_write`) | Nothing is blocked | The gate and the Stop check only arm after the hook has seen at least one tracker write in the task; until then events are logged and nothing is refused |
 | No tracker (`tracker: none`) | No page | Events are still logged locally; nothing is gated |
 
 ## Turning it down

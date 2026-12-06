@@ -68,6 +68,8 @@ It keeps the tracker current without relying on the agent to remember. Everythin
 
 The dispatch gate and the Stop check arm only after the hook has seen one write to the task's tracker, so a setup where those writes are invisible to hooks is never blocked. A second stop always goes through, as with evidence-stop. With `tracker: none`, it only logs.
 
+It reads tracker writes made with `ArtifactData` (by its `url`) and with the claude-artifacts MCP's `db_write` (by the `url` in its answer). Known limits: a refused `db_write` is not seen, because it is not a write, and `db_str_replace` is not read.
+
 The whole design is in [How keel tracks agent work](tracking.md).
 
 ## secrets-guard
