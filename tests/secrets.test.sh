@@ -3,6 +3,7 @@
 set -uo pipefail
 # Run under a UTF-8 locale by default, as macOS terminals and CI runners do, so byte handling that only
 # works in the C locale fails here first. KEEL_TEST_LOCALE picks another locale (for example C).
+# KEEL_TEST_PROGRESS=1 prints "ok <n> <name>" for each passing check, so a hung run's log names its last check; CI sets it.
 if [ -n "${KEEL_TEST_LOCALE:-}" ]; then _tloc=$KEEL_TEST_LOCALE
 else
   _tlocs=$(locale -a 2>/dev/null; true)
@@ -35,6 +36,7 @@ check() { # name, expected substring ("" = no output), actual
   if [ -n "$skipwhy" ]; then skip_line "$1"; return 0; fi
   if { [ -z "$2" ] && [ -z "$3" ]; } || { [ -n "$2" ] && printf '%s' "$3" | grep -q -- "$2"; }; then
     pass=$((pass+1))
+    if [ "${KEEL_TEST_PROGRESS:-}" = 1 ]; then printf 'ok %d %s\n' "$pass" "$1"; fi
   else
     fail=$((fail+1)); printf 'FAIL %s\n  expected: %s\n  actual:   %s\n' "$1" "${2:-<no output>}" "${3:-<no output>}"
   fi
@@ -42,7 +44,9 @@ check() { # name, expected substring ("" = no output), actual
 
 check_rc() { # name, expected exit code, actual (exact match)
   if [ -n "$skipwhy" ]; then skip_line "$1"; return 0; fi
-  if [ "$2" = "$3" ]; then pass=$((pass+1))
+  if [ "$2" = "$3" ]; then
+    pass=$((pass+1))
+    if [ "${KEEL_TEST_PROGRESS:-}" = 1 ]; then printf 'ok %d %s\n' "$pass" "$1"; fi
   else fail=$((fail+1)); printf 'FAIL %s\n  expected exit: %s\n  actual exit:   %s\n' "$1" "$2" "$3"; fi
 }
 

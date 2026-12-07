@@ -21,6 +21,8 @@ jobs:
         run: tests/hooks.test.sh
       - run: tests/skills.test.sh
       - run: tests/secrets.test.sh
+        env:
+          KEEL_TEST_PROGRESS: 1
       - if: runner.os == 'Linux'
         run: dbus-run-session -- bash -c 'printf ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && tests/secrets-backend.test.sh'
       - if: runner.os == 'macOS'
